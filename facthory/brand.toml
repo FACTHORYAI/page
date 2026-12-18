@@ -341,10 +341,34 @@ count = 1
 [[rule]]
 phase = "after"
 why = "The passthrough keys of the docx reader (craft-libs) keep their names"
-files = "crates/*/src/*"
+files = ["crates/*/src/*", "crates/*/tests/*"]
 find = '"facthorypage:(theme\.fonts|vbaProject\.related|customXml\.roots|embedded\.parts|settings\.orig|glossary\.read|app\.kept|unmodelled\.roots|settings\.mailMerge\.rels)"'
 replace = '"wordcraft:\1"'
 regex = true
+
+# craft-docx (craft-libs, a build input used unmodified) writes the application's name into docProps/app.xml
+# and says "WordCraft" until the app names itself; the wrapper names ours before every write.
+[[rule]]
+why = "The documents Facthory Page writes name it, not WordCraft, as their application"
+files = "crates/docx/src/lib.rs"
+find = "    let shared = to_shared_model(doc)?;\n"
+replace = "    craft_docx::set_application_name(\"Facthory Page\");\n    let shared = to_shared_model(doc)?;\n"
+count = 4
+
+[[rule]]
+phase = "after"
+why = "... and the extension URI it writes for a rotated drawing canvas, which the tests read back"
+files = "crates/*/tests/*"
+find = "urn:facthorypage:canvas-xfrm"
+replace = "urn:wordcraft:canvas-xfrm"
+
+[[rule]]
+phase = "after"
+why = "craft-latex (craft-libs) opens every .tex export with upstream's name and address; ours say Facthory Page's"
+files = "crates/formats/src/latex.rs"
+find = "    Ok(craft_latex::export(&to_shared(doc)?))\n"
+replace = "    Ok(craft_latex::export(&to_shared(doc)?).replacen(\"% Written by WordCraft (https://getartcraft.com/apps/wordcraft).\", \"% Written by Facthory Page (https://facthory.com/page).\", 1))\n"
+count = 1
 
 # A PDF test pins the hash of an export, whose Creator and Producer name the app.
 [[rule]]
