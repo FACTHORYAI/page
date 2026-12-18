@@ -299,7 +299,12 @@ def apply() -> None:
     STAMP.write_text(f"{brand['brand']['name']}\n", encoding="utf-8")
     if (ROOT / ".git").exists():
         # The craft-i18n checkout is a repository of its own, not part of this tree's index.
-        outside = [f":(exclude){brand['i18n']['dir']}"] if brand.get("i18n") else []
+        # Upstream's .gitignore names it since 0.21, and git refuses a pathspec that names an ignored path.
+        outside = []
+        if brand.get("i18n"):
+            d = brand["i18n"]["dir"]
+            if subprocess.run(["git", "check-ignore", "-q", d], cwd=ROOT).returncode != 0:
+                outside = [f":(exclude){d}"]
         subprocess.run(["git", "add", "-A", "--", ".", *outside], cwd=ROOT, check=True)
     print(f"branded as {brand['brand']['name']}")
 

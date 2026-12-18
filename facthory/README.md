@@ -15,7 +15,7 @@ Files Facthory adds to upstream's tree, and nothing else:
 | `facthory/brand.toml` | The brand as data: names, app ids, links, publisher, the exact edits, the installer GUID namespace, the mark check |
 | `facthory/rebrand.py` | Applies `brand.toml` to a checkout (`apply`) and checks shipped files for upstream marks (`check`) |
 | `facthory/icons/page.svg` | The Facthory Page icon's glyph: with icons' `notepad-text` in its Chrome style (MIT, `LICENSE-withicons.txt`), recoloured; the source of the icon files, never edited |
-| `facthory/icons/page-macos.svg`, `facthory/icons/page-flat.svg`, `facthory/icons/page-layer.svg` | Written by `facthory/icons/fit.py` from that glyph: on Apple's grid (an 824 of 1024 tile, the glyph at about 75% of its width) for the `.icns`, free-form at 88% of the canvas, cut-outs transparent, for Windows, Linux and the scalable icon, and the glyph alone on a transparent canvas, at the same share of it, as the layer of the macOS 26 icon |
+| `facthory/icons/page-macos.svg`, `facthory/icons/page-flat.svg`, `facthory/icons/page-layer.svg`, `facthory/icons/page-layer-light.svg` | Written by `facthory/icons/fit.py` from that glyph: on Apple's grid (an 824 of 1024 tile, the glyph at about 75% of its width) for the `.icns`, free-form at 88% of the canvas, cut-outs transparent, for Windows, Linux and the scalable icon, and the glyph alone on a transparent canvas, at the same share of it, as the layer of the macOS 26 icon: `page-layer.svg` as it is (pale, for the dark appearance) and `page-layer-light.svg` with the colours of its gradients moved to the darker end of the same hue (for the light appearance) |
 | `facthory/icons/LICENSE-withicons.txt` | The glyph's MIT licence; `render.py` copies its text into `ATTRIBUTION.md`, which the packages ship |
 | `facthory/icons/fit.py` | Measures the glyph and fits it to each platform's icon frame (see Icons) |
 | `facthory/icons/render.py` | Renders the icon set (`facthory/icons/app-icon/`, committed: `.icns`, `.ico`, hicolor PNGs, the scalable icon, the Icon Composer bundle `<base>.icon` of the macOS 26 icon, and the Facthory mark for the About box in a light and a dark file) with resvg, and credits it in `ATTRIBUTION.md` |
@@ -39,7 +39,7 @@ Files Facthory adds to upstream's tree, and nothing else:
 | `.github/workflows/facthory-packages.yml` | Publishes those repositories on GitHub Pages: called by the release, or when a person publishes one |
 | `facthory/dmg/background.svg` | The disk image window, from upstream's, in our colours and with our name |
 | `facthory/update/facthory_update.rs` | The updater, copied into the app at build time (see Updates) |
-| `facthory/ui/facthory_logo.rs` | The About box's logo, copied into the app at build time: the mark on a light theme, the mono mark on a dark one (upstream's About box shows none) |
+| `facthory/ui/facthory_logo.rs` | The About box's logo: the mark on a light theme, the mono mark on a dark one. Not copied into the app since upstream 0.21, whose About box is a dialog of the craft libraries with no place for it; kept for when it has one |
 | `facthory/update/updates_ui.rs` | Replaces upstream's update window (`crates/ui-egui/src/updates_ui.rs`): Help's Check for Updates opens our latest release; upstream's updater is left out (see Updates) |
 | `.github/workflows/facthory-codeql.yml` | CodeQL for rust, python and actions, by hand only: writes SARIF without uploading it to code scanning and keeps it as the artifact `codeql-sarif` (14 days), so the findings of GitHub's default setup can be read |
 | `.github/workflows/facthory-fidelity.yml` | The fidelity corpus run: weekly, by hand, and on corpus changes; pass rates as the job summary |
@@ -238,7 +238,7 @@ glyph is never redrawn or recoloured. Which macOS shows what:
 | macOS 11 to 15 | `CFBundleIconFile` → `Contents/Resources/<name>.icns` | one icon, the light tile, always: those systems have no per-appearance app icons, so a white tile in a dark Dock cannot be fixed there by any file |
 
 What ships: `facthory/icons/app-icon/facthorypage.icon/` (written by `render.py`: `icon.json` with the light fill, the
-dark fill and one layer, `Assets/facthorypage-layer.png`, the glyph alone on a transparent canvas) is copied to
+dark fill and one layer whose glyph has an image per appearance, `Assets/facthorypage-layer-light.png` (the glyph in the darker variation of its colours, for the white tile) and `Assets/facthorypage-layer-dark.png` (the glyph as it is, pale, for the dark tile), each the glyph alone on a transparent canvas; the layer names them only in `image-name-specializations`, with no `image-name`, because Xcode 27.3's `ictool` and `actool` ignore the specializations when it is there) is copied to
 `assets/app-icon/` with the rest of the set. `packaging/macos/package.sh` calls `facthory/appicon.py build` (a rule
 in `brand.toml`) after the bundle's files are in place and before it is signed: it selects Xcode 26.0.1 (the
 `macos-15` image has it beside its default 16.4), runs `actool` as Tauri's bundler does with
