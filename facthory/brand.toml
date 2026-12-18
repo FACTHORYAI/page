@@ -138,7 +138,7 @@ count = 2
 [[rule]]
 files = "crates/ui-egui/src/chrome/title_bar.rs"
 find = 'IconId::new("discordPill")'
-replace = 'IconId::new("help")'
+replace = 'crate::icons::spec("help")'
 count = 2
 
 [[rule]]
@@ -153,7 +153,7 @@ files = "crates/ui-egui/src/ribbon/review.rs"
 find = '''.label(tl!("Community\nDiscord").to_string())
             .icon(IconId::new("discord"))'''
 replace = '''.label(tl!("Help and\nFeedback").to_string())
-            .icon(IconId::new("help"))'''
+            .icon(crate::icons::spec("help"))'''
 count = 1
 
 [[rule]]
@@ -244,6 +244,35 @@ count = 1
 # (upstream's tests/chrome.rs, chrome/tests.rs and tests.rs); the branded build calls it Help (title
 # bar) and Help and feedback (File page's link).
 [[rule]]
+why = "A test says the stable About box has no link to upstream's issue tracker; ours is the issue tracker (where the Discord link was) in every window"
+files = "crates/ui-egui/src/credits.rs"
+find = '''        let stable = super::about_info_for(LaunchIdentity::Stable, Some(COMMIT));
+        assert!(!stable.links.iter().any(|link| link.url == "https://github.com/storytold/wordcraft/issues"));
+'''
+replace = ""
+count = 1
+
+[[rule]]
+why = "A test of the File page's footer wants the community link, which ours hides by default"
+files = "crates/ui-egui/src/backstage/tests.rs"
+find = '''    let discord = h.get_by_label("Discord community").rect();
+    assert!(discord.max.y <= about.min.y + 1.0, "the community link is above About: {discord:?} {about:?}");
+'''
+replace = ""
+count = 1
+
+[[rule]]
+why = "A test looks for the status bar's page button by 'Page ', which our name ('Facthory Page User' on the avatar) also contains"
+files = "crates/ui-egui/src/chrome/tests.rs"
+find = '''        h.query_all(By::new().role(Role::Button).label_contains("Page "))
+            .next()
+'''
+replace = '''        h.query_all(By::new().role(Role::Button).label_contains("Page "))
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Page ")))
+'''
+count = 1
+
+[[rule]]
 why = "The community-button tests look for our labels"
 files = "crates/ui-egui/src/tests/chrome.rs"
 find = 'const DISCORD_TITLE_NAME: &str = "Discord";'
@@ -271,10 +300,51 @@ replace = '"Help"'
 count = 3
 
 [[rule]]
+why = "The title bar's community button is hidden by default here, so the avatar's neighbour is not in the default title bar"
 files = "crates/ui-egui/src/tests.rs"
-find = '(Role::Button, "Discord"),'
-replace = '(Role::Button, "Help"),'
+find = '''        (Role::Button, "Discord"),
+'''
+replace = ""
 count = 1
+
+[[rule]]
+why = "Our title-bar button is named Help, as the ribbon's Help tab is: the test looks for the button"
+files = "crates/ui-egui/src/tests/chrome.rs"
+find = "h.query_by_label(DISCORD_TITLE_NAME).is_some()"
+replace = "h.query_by_role_and_label(egui::accesskit::Role::Button, DISCORD_TITLE_NAME).is_some()"
+count = 1
+
+[[rule]]
+why = "Upstream's test of the title-bar pill's accent fill and ink (#7311): ours is the help button, with neither"
+files = "crates/ui-egui/src/chrome/tests.rs"
+find = '''(?s)/// #7311: the title bar's Discord community button keeps.*?\n\}\n\n'''
+replace = ""
+regex = true
+count = 1
+
+[[rule]]
+why = "A background window asks for no frame to blink the caret: after the first frames, which in this build still ask for one (a delay of 100 ms) before they settle"
+files = "crates/ui-egui/src/canvas/tests.rs"
+find = '''    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page keeps the keyboard focus");'''
+replace = '''    for _ in 0..40 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page keeps the keyboard focus");'''
+count = 1
+
+# The docx reader of craft-libs (a build input, used unmodified) keys the document's passthrough parts
+# with its own names, "wordcraft:<part>"; the tokens renamed the app's own uses of two of them, so they
+# are put back or the app and the reader no longer meet (theme fonts would never reach the layout).
+[[rule]]
+phase = "after"
+why = "The passthrough keys of the docx reader (craft-libs) keep their names"
+files = "crates/*/src/*"
+find = '"facthorypage:(theme\.fonts|vbaProject\.related|customXml\.roots|embedded\.parts|settings\.orig|glossary\.read|app\.kept|unmodelled\.roots|settings\.mailMerge\.rels)"'
+replace = '"wordcraft:\1"'
+regex = true
 
 # A PDF test pins the hash of an export, whose Creator and Producer name the app.
 [[rule]]
