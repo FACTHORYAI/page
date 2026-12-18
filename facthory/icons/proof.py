@@ -137,9 +137,13 @@ def fill_of(icon: Path, appearance: str) -> tuple[tuple[int, int, int], tuple[in
     raise SystemExit(f"error: {icon}/icon.json has no {appearance} fill")
 
 
-def layer_of(icon: Path) -> Image.Image:
+def layer_of(icon: Path, appearance: str = "default") -> Image.Image:
+    """The glyph's image of an appearance (the layer has one per appearance in image-name-specializations; tinted and
+    clear are the system's, made from the default one)."""
     data = json.loads((icon / "icon.json").read_text(encoding="utf-8"))
-    name = data["groups"][0]["layers"][0]["image-name"]
+    layer = data["groups"][0]["layers"][0]
+    by = {s.get("appearance", "default"): s["value"] for s in layer.get("image-name-specializations", [])}
+    name = by.get(appearance) or by.get("default") or layer["image-name"]
     return Image.open(icon / "Assets" / name).convert("RGBA")
 
 
@@ -169,7 +173,7 @@ def appearance_tile(icon: Path, which: str, canvas: int = 1024) -> Image.Image:
     body = 824 * canvas / 1024
     mask = squircle(canvas, body)
     side = round(body)
-    layer = layer_of(icon).resize((side, side), Image.LANCZOS)
+    layer = layer_of(icon, which).resize((side, side), Image.LANCZOS)
     edge = round((canvas - body) / 2)
     out = Image.new("RGBA", (canvas, canvas), (0, 0, 0, 0))
     if which in ("default", "dark"):
@@ -200,7 +204,7 @@ def appearance_tile(icon: Path, which: str, canvas: int = 1024) -> Image.Image:
 def grid_check(icon: Path, which: str) -> Image.Image:
     """A 1024 canvas with the guides drawn over the icon: the 824 tile's box, the glyph's box and the canvas's centre."""
     im = appearance_tile(icon, which, 1024).convert("RGBA")
-    layer = layer_of(icon)
+    layer = layer_of(icon, which)
     side = 824
     box = layer.resize((side, side), Image.LANCZOS).getchannel("A").point(lambda v: 255 if v > fit.ALPHA_EDGE else 0).getbbox()
     d = ImageDraw.Draw(im)

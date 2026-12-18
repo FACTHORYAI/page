@@ -11,13 +11,16 @@ in the Dock. This script measures the glyph, then writes three files that place 
                        width (never more than 82% of its height), optically centred
   <product>-flat.svg   Windows, Linux and the scalable icon: no tile, the free-form glyph with its
                        cut-outs transparent, its longer side at 88% of the 1024 canvas
-  <product>-layer.svg  The layer of the macOS appearance-aware icon (render.py's <base>.icon): the glyph
+  <product>-layer.svg  The layer of the macOS appearance-aware icon (render.py's <base>.icon), for its dark appearance: the glyph
                        alone on a transparent 1024 canvas, at the same share of the canvas as the glyph
                        has of the macOS tile, so the system's tile (the light and the dark fill of
                        icon.json, which render.py writes from tile_colours() below) frames it as the
                        .icns tile does
 
-The glyph is placed uniformly scaled and nothing else: not redrawn, recoloured or cropped.
+  <product>-layer-light.svg  The same layer for the light appearance, the glyph's gradients in the darker variation of
+                       their colours (`deepen`), so it does not wash out on the white tile
+
+The glyph is placed uniformly scaled; only the light appearance's layer has its colours moved: not redrawn, recoloured or cropped.
 `render.py` renders the platform files from the two.
 
   python3 facthory/icons/fit.py --product page        write the three files (needs resvg and Pillow)
@@ -58,6 +61,11 @@ DARK_SATURATION = 0.45
 DARK_LIGHTNESS = (0.19, 0.08)
 DARK_EDGE_LIGHTNESS = 0.30
 SHADOW = "#0B1F2A"
+# The glyph for the light appearance of the macOS 26 icon: the same shapes, with the colours of its gradients moved to
+# the darker end of the same hue, so it does not wash out on the white tile (see `deepen`). The dark appearance keeps
+# the glyph as it is: pale on the dark tile.
+DEEP_LIGHTNESS = (0.14, 0.38)  # L' = a + b * L, in HLS
+DEEP_SATURATION = 0.22  # added to the colour's saturation (capped at 1), so a darkened pale colour is not grey
 
 
 def hex_rgb(colour: str) -> tuple[int, int, int]:
@@ -113,11 +121,33 @@ def measure(glyph: Path) -> dict[str, float]:
     return {"x0": box[0] * k, "y0": box[1] * k, "x1": box[2] * k, "y1": box[3] * k, "mx": cx, "my": cy}
 
 
-def inner(glyph: Path) -> str:
-    """The inside of the glyph's SVG, exactly as it is."""
+def deepen_colour(colour: str, product: str) -> str:
+    """One gradient colour in the darker variation: lightness squeezed into the lower half, saturation raised, hue kept
+    (a grey or white takes the product's hue, the one of its tile, instead of red)."""
+    if len(colour) == 4:  # #fff
+        colour = "#" + "".join(c * 2 for c in colour[1:])
+    r, g, b = (c / 255 for c in hex_rgb(colour))
+    h, l, sat = colorsys.rgb_to_hls(r, g, b)
+    if sat < 0.05:
+        h = colorsys.rgb_to_hls(*(c / 255 for c in hex_rgb(TILE_EDGE[product])))[0]
+    if l < 0.25:  # the outline and the deep shadows stay as they are
+        return colour.upper()
+    l = DEEP_LIGHTNESS[0] + DEEP_LIGHTNESS[1] * l
+    return rgb_hex(*colorsys.hls_to_rgb(h, l, min(1.0, sat + DEEP_SATURATION)))
+
+
+def deepen(svg: str, product: str) -> str:
+    """The glyph's SVG with every gradient stop's colour in the darker variation. Shapes, offsets, the dark outline, the
+    shadows and the white shines (plain fills, not stops) are unchanged."""
+    return re.sub(r'stop-color="(#[0-9A-Fa-f]{3,6})"', lambda m: f'stop-color="{deepen_colour(m.group(1), product)}"', svg)
+
+
+def inner(glyph: Path, product: str, deep: bool = False) -> str:
+    """The inside of the glyph's SVG, exactly as it is (or, for the light appearance, with the colours of its gradients deepened)."""
     text = glyph.read_text(encoding="utf-8")
     body = re.sub(r"^\s*<svg[^>]*>", "", text, count=1)
-    return re.sub(r"</svg>\s*$", "", body).strip()
+    body = re.sub(r"</svg>\s*$", "", body).strip()
+    return deepen(body, product) if deep else body
 
 
 def optical_centre(m: dict[str, float]) -> tuple[float, float]:
@@ -126,12 +156,12 @@ def optical_centre(m: dict[str, float]) -> tuple[float, float]:
     return bx + OPTICAL * (m["mx"] - bx), by + OPTICAL * (m["my"] - by)
 
 
-def placed(glyph: Path, m: dict[str, float], scale: float, cx: float, cy: float) -> str:
+def placed(glyph: Path, product: str, m: dict[str, float], scale: float, cx: float, cy: float, deep: bool = False) -> str:
     """The glyph scaled by `scale` (pixels per unit), its optical centre at (cx, cy) of the canvas."""
     ox, oy = optical_centre(m)
     size = GLYPH_UNITS * scale
     x, y = cx - ox * scale, cy - oy * scale
-    return f'<svg x="{x:.2f}" y="{y:.2f}" width="{size:.2f}" height="{size:.2f}" viewBox="0 0 {GLYPH_UNITS} {GLYPH_UNITS}">{inner(glyph)}</svg>'
+    return f'<svg x="{x:.2f}" y="{y:.2f}" width="{size:.2f}" height="{size:.2f}" viewBox="0 0 {GLYPH_UNITS} {GLYPH_UNITS}">{inner(glyph, product, deep)}</svg>'
 
 
 def macos_scale(m: dict[str, float]) -> float:
@@ -158,7 +188,7 @@ def macos_svg(product: str, glyph: Path, m: dict[str, float], tile: str = "light
         f'<filter id="drop" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="10" stdDeviation="11" flood-color="{SHADOW}" flood-opacity=".30"/></filter></defs>\n'
         f'<rect x="{x0}" y="{x0}" width="{MACOS_BODY}" height="{MACOS_BODY}" rx="{r}" fill="url(#tile)" filter="url(#drop)"/>\n'
         f'<rect x="{x0 + 1.5}" y="{x0 + 1.5}" width="{MACOS_BODY - 3}" height="{MACOS_BODY - 3}" rx="{r - 1.5:.2f}" fill="none" stroke="{edge}" stroke-width="3"/>\n'
-        f"{placed(glyph, m, scale, cx, cy)}\n</svg>\n"
+        f"{placed(glyph, product, m, scale, cx, cy)}\n</svg>\n"
     )
 
 
@@ -169,7 +199,7 @@ def flat_svg(product: str, glyph: Path, m: dict[str, float]) -> str:
         f"<!-- Facthory {product.capitalize()} app icon for Windows and Linux: {product}.svg (with icons, Chrome style, MIT; LICENSE-withicons.txt),\n"
         f"     recoloured by Bandpey GmbH, scaled by facthory/icons/fit.py so its longer side is {int(FLAT_SHARE * 100)}% of the canvas.\n"
         f"     No tile; the glyph's cut-outs stay transparent. The glyph itself is unchanged. -->\n"
-        f"{placed(glyph, m, scale, CANVAS / 2, CANVAS / 2)}\n</svg>\n"
+        f"{placed(glyph, product, m, scale, CANVAS / 2, CANVAS / 2)}\n</svg>\n"
     )
 
 
@@ -178,25 +208,33 @@ def layer_scale(m: dict[str, float]) -> float:
     return macos_scale(m) * CANVAS / MACOS_BODY
 
 
-def layer_svg(product: str, glyph: Path, m: dict[str, float]) -> str:
+def layer_svg(product: str, glyph: Path, m: dict[str, float], deep: bool = False) -> str:
+    """The layer of the macOS 26 icon: `deep` is the one of the light appearance (the glyph's gradients in the darker
+    variation of their colours), otherwise the one of the dark appearance (the glyph as it is)."""
     scale = layer_scale(m)
+    which = (
+        "The glyph for the LIGHT appearance: the colours of its gradients moved to the darker end of the same hue (fit.py, deepen);\n"
+        "     the shapes, the outline and the shines are the glyph's own." if deep else
+        "The glyph for the DARK appearance, as it is (pale, for the dark tile)."
+    )
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{CANVAS}" height="{CANVAS}" viewBox="0 0 {CANVAS} {CANVAS}">\n'
         f"<!-- Facthory {product.capitalize()} icon layer for macOS: {product}.svg (with icons, Chrome style, MIT; LICENSE-withicons.txt),\n"
         f"     recoloured by Bandpey GmbH, scaled and placed by facthory/icons/fit.py on the canvas that is the whole tile of the\n"
         f"     appearance-aware icon: the glyph's box {100 * scale * (m['x1'] - m['x0']) / CANVAS:.0f}% of its width, as on the .icns tile.\n"
-        f"     The glyph itself is unchanged; the tile is the system's, filled by icon.json. -->\n"
-        f"{placed(glyph, m, scale, CANVAS / 2, CANVAS / 2)}\n</svg>\n"
+        f"     {which} The tile is the system's, filled by icon.json. -->\n"
+        f"{placed(glyph, product, m, scale, CANVAS / 2, CANVAS / 2, deep)}\n</svg>\n"
     )
 
 
 def write_all(product: str, out: Path = HERE) -> list[Path]:
     glyph = HERE / f"{product}.svg"
     m = measure(glyph)
-    paths = [out / f"{product}-macos.svg", out / f"{product}-flat.svg", out / f"{product}-layer.svg"]
+    paths = [out / f"{product}-macos.svg", out / f"{product}-flat.svg", out / f"{product}-layer.svg", out / f"{product}-layer-light.svg"]
     paths[0].write_text(macos_svg(product, glyph, m), encoding="utf-8")
     paths[1].write_text(flat_svg(product, glyph, m), encoding="utf-8")
     paths[2].write_text(layer_svg(product, glyph, m), encoding="utf-8")
+    paths[3].write_text(layer_svg(product, glyph, m, deep=True), encoding="utf-8")
     return paths
 
 
