@@ -15,6 +15,20 @@ name = "WordCraft"
 team = "ArtCraft team"
 repository = "https://github.com/storytold/wordcraft"
 
+# Upstream's git dependencies whose source is carried in this repository (facthory/vendor_libs.py: an archive each,
+# unmodified, at the revision Cargo.lock pins). rebrand.py unpacks it, builds against it through `[patch]`
+# path entries and brands it like the rest, so no mark of the library reaches what ships. Its licences,
+# NOTICE and ATTRIBUTION files are never touched (skip above).
+[[vendor]]
+url = "https://github.com/storytold/craft-libs"
+dir = "third_party/craft-libs"
+licence = "MIT OR Apache-2.0"
+
+[[vendor]]
+url = "https://github.com/storytold/craft-ai-integrations"
+dir = "third_party/craft-ai-integrations"
+licence = "MIT OR Apache-2.0"
+
 [icon]
 # The glyph is page.svg, unchanged; facthory/icons/fit.py places it: page-macos.svg (Apple's grid), page-flat.svg
 # (Windows, Linux, the scalable icon) and page-layer.svg (the layer of the macOS 26 appearance-aware icon).
@@ -90,7 +104,7 @@ licence = "MIT"
 
 [files]
 # Never touched: upstream's licences and notices stay exactly as written (Apache-2.0 §4).
-skip = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", ".github"]
+skip = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", ".github", "third_party/*/LICENSE*", "third_party/*/NOTICE", "third_party/*/ATTRIBUTION.md", "third_party/*/src/licenses/*"]
 # Credit files: only tokens marked credits = true (ids, paths, URLs) apply, so upstream's authors
 # keep their credit while the paths they name follow the renames.
 credits = ["ATTRIBUTION.md", "contributors"]
@@ -99,18 +113,41 @@ delete = ["docs/brand"]
 # Authorship lines the tokens would otherwise turn into a false credit: upstream's data files
 # (the spelling supplements, embedded in the app) say who wrote them.
 keep = [
+  # The credit to upstream stays as written, which the ArtCraft token would turn into ours.
+  "ArtCraft Team",
+  "ArtCraft team",
   "Written by WordCraft contributors",
-  # The environment variable craft-proof (a build input we can't edit) reads for a folder of
-  # Hunspell dictionaries; the app's help names the variable that works.
-  "WORDCRAFT_DICTIONARIES",
 ]
 
 # ---------------------------------------------------------------------------------------------
 # Rules before the tokens, on upstream's text. Each fails the build when upstream moves it.
 
 [[rule]]
-why = "ProgIDs, the AppDir and other dotted names cannot take the space in the display name"
-files = ["packaging/*", "apps/*"]
+why = "The carried sources (third_party/) keep their own attribution files; `cargo xtask assets` asks ATTRIBUTION.md for rows of this repository's files, not for theirs"
+files = "xtask/src/assets.rs"
+find = "pub fn is_asset(path: &str) -> bool {\n"
+replace = "pub fn is_asset(path: &str) -> bool {\n    if path.starts_with(\"third_party/\") {\n        return false;\n    }\n"
+count = 1
+
+# `optional = true`: no match is fine (a rule that is about what upstream may or may not say).
+[[rule]]
+why = "Comments in the root manifest that name upstream's repositories do not ship, and name them"
+files = "Cargo.toml"
+regex = true
+find = '(?m)^[ \t]*#[^\n]*storytold[^\n]*\n'
+replace = ""
+optional = true
+
+[[rule]]
+why = "The CLI's feature report links upstream's RFC repository; the report says what it counts without the link"
+files = "apps/wordcraft-cli/src/main.rs"
+find = "**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): "
+replace = "**Headless: "
+count = 1
+
+[[rule]]
+why = "ProgIDs, the AppDir and other dotted names cannot take the space in the display name (also in the code and the carried sources: a raw string of XML cannot be told from code by the tokens)"
+files = ["packaging/*", "apps/*", "crates/*", "third_party/*"]
 find = 'WordCraft\.(?=[A-Z])'
 replace = 'FacthoryPage.'
 regex = true
@@ -333,41 +370,6 @@ replace = '''    for _ in 0..40 {
         h.app_frame();
     }
     assert!(h.state().canvas.focused(&ctx), "the page keeps the keyboard focus");'''
-count = 1
-
-# The docx reader of craft-libs (a build input, used unmodified) keys the document's passthrough parts
-# with its own names, "wordcraft:<part>"; the tokens renamed the app's own uses of two of them, so they
-# are put back or the app and the reader no longer meet (theme fonts would never reach the layout).
-[[rule]]
-phase = "after"
-why = "The passthrough keys of the docx reader (craft-libs) keep their names"
-files = ["crates/*/src/*", "crates/*/tests/*"]
-find = '"facthorypage:(theme\.fonts|vbaProject\.related|customXml\.roots|embedded\.parts|settings\.orig|glossary\.read|app\.kept|unmodelled\.roots|settings\.mailMerge\.rels)"'
-replace = '"wordcraft:\1"'
-regex = true
-
-# craft-docx (craft-libs, a build input used unmodified) writes the application's name into docProps/app.xml
-# and says "WordCraft" until the app names itself; the wrapper names ours before every write.
-[[rule]]
-why = "The documents Facthory Page writes name it, not WordCraft, as their application"
-files = "crates/docx/src/lib.rs"
-find = "    let shared = to_shared_model(doc)?;\n"
-replace = "    craft_docx::set_application_name(\"Facthory Page\");\n    let shared = to_shared_model(doc)?;\n"
-count = 4
-
-[[rule]]
-phase = "after"
-why = "... and the extension URI it writes for a rotated drawing canvas, which the tests read back"
-files = "crates/*/tests/*"
-find = "urn:facthorypage:canvas-xfrm"
-replace = "urn:wordcraft:canvas-xfrm"
-
-[[rule]]
-phase = "after"
-why = "craft-latex (craft-libs) opens every .tex export with upstream's name and address; ours say Facthory Page's"
-files = "crates/formats/src/latex.rs"
-find = "    Ok(craft_latex::export(&to_shared(doc)?))\n"
-replace = "    Ok(craft_latex::export(&to_shared(doc)?).replacen(\"% Written by WordCraft (https://getartcraft.com/apps/wordcraft).\", \"% Written by Facthory Page (https://facthory.com/page).\", 1))\n"
 count = 1
 
 # A PDF test pins the hash of an export, whose Creator and Producer name the app.
@@ -719,6 +721,7 @@ to = "FACTHORY_PAGE"
 [[token]]
 from = "WordCraft"
 to = "Facthory Page"
+code = "FacthoryPage"
 
 [[token]]
 from = "Wordcraft"
@@ -874,6 +877,192 @@ data = ["language-data/en-us/en-extra.txt"]
 # ---------------------------------------------------------------------------------------------
 # `rebrand.py check`: no upstream mark in what ships, except the credits above.
 
+# ---------------------------------------------------------------------------------------------
+# Carried upstream sources (third_party/, facthory/vendor_libs.py) are branded by these same tokens,
+# so they hold the names of upstream's other apps and of its launcher too: the Craft suite's apps
+# become Facthory's (Page, Grid, Deck) and the others ones named alike, one word each, so no list of
+# apps, theme key or profile name ends up with two entries of one name.
+
+[[token]]
+from = "GRIDCRAFT"
+to = "FACTHORY_GRID"
+
+[[token]]
+from = "GridCraft"
+to = "Facthory Grid"
+code = "FacthoryGrid"
+
+[[token]]
+from = "Gridcraft"
+to = "FacthoryGrid"
+
+[[token]]
+from = "gridcraft"
+to = "facthorygrid"
+
+[[token]]
+from = "DECKCRAFT"
+to = "FACTHORY_DECK"
+
+[[token]]
+from = "DeckCraft"
+to = "Facthory Deck"
+code = "FacthoryDeck"
+
+[[token]]
+from = "Deckcraft"
+to = "FacthoryDeck"
+
+[[token]]
+from = "deckcraft"
+to = "facthorydeck"
+
+[[token]]
+from = "PHOTOCRAFT"
+to = "FACTHORY_PHOTO"
+
+[[token]]
+from = "PhotoCraft"
+to = "Facthory Photo"
+code = "FacthoryPhoto"
+
+[[token]]
+from = "Photocraft"
+to = "FacthoryPhoto"
+
+[[token]]
+from = "photocraft"
+to = "facthoryphoto"
+
+[[token]]
+from = "FILMCRAFT"
+to = "FACTHORY_FILM"
+
+[[token]]
+from = "FilmCraft"
+to = "Facthory Film"
+code = "FacthoryFilm"
+
+[[token]]
+from = "Filmcraft"
+to = "FacthoryFilm"
+
+[[token]]
+from = "filmcraft"
+to = "facthoryfilm"
+
+[[token]]
+from = "EFFECTCRAFT"
+to = "FACTHORY_EFFECT"
+
+[[token]]
+from = "EffectCraft"
+to = "Facthory Effect"
+code = "FacthoryEffect"
+
+[[token]]
+from = "Effectcraft"
+to = "FacthoryEffect"
+
+[[token]]
+from = "effectcraft"
+to = "facthoryeffect"
+
+[[token]]
+from = "LIGHTCRAFT"
+to = "FACTHORY_LIGHT"
+
+[[token]]
+from = "LightCraft"
+to = "Facthory Light"
+code = "FacthoryLight"
+
+[[token]]
+from = "Lightcraft"
+to = "FacthoryLight"
+
+[[token]]
+from = "lightcraft"
+to = "facthorylight"
+
+[[token]]
+from = "DESIGNCRAFT"
+to = "FACTHORY_DESIGN"
+
+[[token]]
+from = "DesignCraft"
+to = "Facthory Design"
+code = "FacthoryDesign"
+
+[[token]]
+from = "Designcraft"
+to = "FacthoryDesign"
+
+[[token]]
+from = "designcraft"
+to = "facthorydesign"
+
+[[token]]
+from = "VECTORCRAFT"
+to = "FACTHORY_VECTOR"
+
+[[token]]
+from = "VectorCraft"
+to = "Facthory Vector"
+code = "FacthoryVector"
+
+[[token]]
+from = "Vectorcraft"
+to = "FacthoryVector"
+
+[[token]]
+from = "vectorcraft"
+to = "facthoryvector"
+
+[[token]]
+from = "PDFCRAFT"
+to = "FACTHORY_PDF"
+
+[[token]]
+from = "PdfCraft"
+to = "Facthory PDF"
+code = "FacthoryPDF"
+
+[[token]]
+from = "PDFCraft"
+to = "Facthory PDF"
+code = "FacthoryPDF"
+
+[[token]]
+from = "Pdfcraft"
+to = "FacthoryPdf"
+
+[[token]]
+from = "pdfcraft"
+to = "facthorypdf"
+
+# The launcher and the team's other names: Facthory has no launcher, so what names it names Facthory.
+[[token]]
+from = "ArtCraft Launcher"
+to = "Facthory"
+
+[[token]]
+from = "getartcraft"
+to = "facthory"
+
+[[token]]
+from = "ARTCRAFT"
+to = "FACTHORY"
+
+[[token]]
+from = "ArtCraft"
+to = "Facthory"
+
+[[token]]
+from = "artcraft"
+to = "facthory"
+
+
 [check]
 paths = ["packaging", "assets", "apps/*/build.rs", "apps/*/index.html", "Cargo.toml"]
 # Developer notes and scripts under packaging/ do not ship.
@@ -899,21 +1088,11 @@ allow = [
   'Released into the public domain (CC0-1.0) by the DesignCraft contributors.',
   # Build input used unmodified (Cargo git dependency), not a product surface.
   'https://github.com/storytold/craft-libs',
-  "craft-proof is storytold/craft-libs main",
-  # craft-proof (craft-libs, a build input we can't edit) names the folder it reads dictionaries from
-  # and credits the English word supplement's authors in the language data window.
-  'WORDCRAFT_DICTIONARIES',
-  'wordcraftdictionaries',
-  # The same crate's dictionary folders on Windows and macOS (one string in the binary, with the
-  # path separators stripped by the scan): …/WordCraft/dictionaries, beside LibreOffice's.
-  'LibreOfficeshareextensionsWordCraftdictionaries',
-  'WordCraftdictionaries',
-  'Application SupportWordCraftdictionaries',
-  'Library/Application Support/WordCraft/dictionaries',
-  'WordCraft/dictionaries',
-  'is written by WordCraft contributors and licensed MIT OR Apache-2.0.',
+  'https://github.com/storytold/craft-ai-integrations',
   # An English word in the Hunspell dictionaries embedded from craft-i18n, not a mark.
   'storyteller/MS',
+  # String tables put a name that ends in "grid" before the paths of the craft_ui crates (Grid + craft_ui_widgets).
+  'Gridcraft_ui', 'gridcraft_ui',
   # Upstream's forks of egui and winit (Cargo git dependencies), and the translations the
   # Flatpak recipe checks out: build inputs used unmodified.
   'https://github.com/storytold/egui.git',

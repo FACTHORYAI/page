@@ -177,6 +177,13 @@ def attribution(brand: dict, out: Path) -> None:
         else:
             rows.append(f"| `{rel(p)}` | {author} | rendered from `{rel(mac if p in mac_files else flat)}` by `facthory/icons/render.py` | {licence} |")
     rows += [f"| `facthory/{a['path']}` | {a['author']} | {a['source']} | {a['licence']} |" for a in brand.get("asset", [])]
+    # The sources of upstream's git dependencies that this repository carries (vendor_libs.py): not Facthory's files,
+    # but this block is where a reader looks for what the tree holds, and their own licences travel with them.
+    carried = []
+    for v in brand.get("vendor", []):
+        rev_file = ROOT / v["dir"] / "REVISION"
+        rev = rev_file.read_text(encoding="utf-8").strip() if rev_file.is_file() else "unknown"
+        carried.append(f"| `{v['dir']}/` | the repository's contributors (licences, NOTICE and ATTRIBUTION.md inside, unmodified) | `{v['url']}` at `{rev}`, the crates the build uses and those they name as dependencies | {v.get('licence', 'see its LICENSE files')} |")
     # The glyph's licence text goes in the block, so it travels wherever ATTRIBUTION.md does.
     tail = []
     if "notice" in icon:
@@ -185,7 +192,7 @@ def attribution(brand: dict, out: Path) -> None:
         tail += ["", icon["note"].strip()]
     block = "\n".join(
         [f"{BEGIN}: Facthory's own files, written by facthory/icons/render.py; see facthory/README.md -->",
-         "| Facthory asset | Author | Source | Licence |", "|---|---|---|---|", *rows, *tail, END]
+         "| Facthory asset | Author | Source | Licence |", "|---|---|---|---|", *rows, *tail, *(["", "| Carried upstream source | Author | Source | Licence |", "|---|---|---|---|", *carried] if carried else []), END]
     )
     if BEGIN in text:
         start = text.index(BEGIN)

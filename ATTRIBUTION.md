@@ -69,6 +69,11 @@ SOFTWARE.
 ```
 
 Facthory's marks (`facthory/icons/brand/`, and the two renders of them in `app-icon/` that the About box draws) are the brand of Bandpey GmbH, copied unmodified from the Facthory Design System. They are not open source and not covered by this project's MIT OR Apache-2.0 licence: they may be used unmodified only, to name Facthory's own builds, and a logo is never recoloured, stretched, cropped or redrawn. They are not in the app icons.
+
+| Carried upstream source | Author | Source | Licence |
+|---|---|---|---|
+| `third_party/craft-libs/` | the repository's contributors (licences, NOTICE and ATTRIBUTION.md inside, unmodified) | `https://github.com/storytold/craft-libs` at `21804e1e7e523b7d17d6ad6b80d401eee3e14320`, the crates the build uses and those they name as dependencies | MIT OR Apache-2.0 |
+| `third_party/craft-ai-integrations/` | the repository's contributors (licences, NOTICE and ATTRIBUTION.md inside, unmodified) | `https://github.com/storytold/craft-ai-integrations` at `d94a3593adcff504eaaad9e5aee4c84fd2f07a72`, the crates the build uses and those they name as dependencies | MIT OR Apache-2.0 |
 <!-- facthory:end -->
 
 Every non-code asset in this repository (fonts, icons, images, example documents) is listed here with its author, source and licence. `cargo xtask assets` (part of `cargo xtask ci`) fails if an asset file is missing from this table.

@@ -183,6 +183,32 @@ sibling apps, upstream's domains and publisher) is left in the shipped text (`pa
 `assets/`, build scripts) or in the built binaries, outside the credits `brand.toml` allows.
 The branded build runs it on the release binaries.
 
+## Carried sources
+
+Upstream builds against git dependencies of its own organisation (craft-libs, and in some apps
+craft-ai-integrations or vectorcraft), whose source would otherwise never pass through the brand and
+whose strings (help texts, format identifiers, the other apps' names, panic locations) would reach
+our binaries under upstream's names. `third_party/<repository>/source.tar.xz` carries each one **unmodified**
+(one deterministic archive, so thousands of upstream's files do not sit in front of every tool that reads
+the repository), at the revision `Cargo.lock` pins, with its `REVISION`, licence and notice files beside
+it; `rebrand.py` unpacks it into `src/` and builds against it (`[[vendor]]` in `brand.toml`):
+the `[patch]` entries that name the repository's git address point into the copy, and the same
+tokens and rules brand it like the rest of the tree. The copy is the crates a build uses and the crates
+those name as dependencies of any kind (cargo loads their manifests with the repository's
+workspace), plus the repository's root files and its `licenses/` (licences, NOTICE, ATTRIBUTION.md).
+Every crate in them is MIT OR Apache-2.0 (the vendored libraries inside keep their own notices);
+ATTRIBUTION.md's Facthory block lists each copy with its revision.
+
+- `python3 facthory/vendor_libs.py` brings every copy to the revision `Cargo.lock` pins;
+  `--check` fails when one is not at it. `facthory/sync.py merge` runs it after a merge and commits
+  the result apart from the merge (`python3 facthory/test_vendor_libs.py` tests both).
+- Nothing in `third_party/` is edited. A mark in it is a token or a rule in `brand.toml`; tokens
+  keep working across revisions, a rule that no longer matches fails the build (`optional = true`
+  for the ones about text upstream may drop). A token with `code` takes that form in Rust code where
+  the word is not inside a string ("Facthory Page" in a string, `FacthoryPage` as a name).
+- Data checkouts (craft-fonts, craft-i18n) are fonts and language tables; the strings of craft-i18n
+  that ship are branded through `[i18n]`.
+
 ## Upstream sync
 
 `.github/workflows/upstream-sync.yml` runs as the GitHub App **facthory-office-sync**
