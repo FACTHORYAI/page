@@ -390,6 +390,15 @@ def apply() -> None:
     if STAMP.exists():
         raise BrandError(f"this tree is already branded ({STAMP.name} exists); start from a fresh checkout")
     brand = load()
+    if brand.get("vendor"):
+        # The carried sources must be the revision Cargo.lock pins, and what their archive says.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import vendor_libs
+
+        if vendor_libs.ROOT != ROOT:
+            vendor_libs.ROOT = ROOT
+        if vendor_libs.run(check=True) != 0:
+            raise BrandError("the carried sources are not what Cargo.lock pins: run facthory/vendor_libs.py")
     files = [p for p in tracked() if not p.startswith("facthory/")] + i18n_files(brand)
     files += apply_vendor(brand)
     apply_rules(brand, files, "before")

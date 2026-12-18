@@ -8,6 +8,7 @@ crate that only a dev-dependency names, a nested crate, and a crate the second r
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -90,6 +91,14 @@ class Carried(unittest.TestCase):
         write(self.repo / "Cargo.toml", f'[workspace]\nmembers = ["app"]\n[patch.crates-io]\nlib-kit = {{ git = "{self.url}", rev = "{self.first}" }}\n')
         for mod in (vendor_libs, rebrand, sync):
             mod.ROOT = self.repo
+        # What render.py --attribution does for the carried sources: one line per copy, with its revision.
+        write(self.repo / "facthory" / "icons" / "render.py", """
+            import pathlib
+            root = pathlib.Path(__file__).resolve().parents[2]
+            rev = (root / "third_party/lib/REVISION").read_text().strip()
+            (root / "ATTRIBUTION.md").write_text(f"carried third_party/lib at {rev}\\n")
+        """)
+        write(self.repo / "ATTRIBUTION.md", "carried\n")
 
     def pin(self, rev: str, *names: str) -> None:
         write(self.repo / "Cargo.lock", "version = 4\n\n" + lock(self.url, rev, *names))
@@ -134,6 +143,69 @@ class Carried(unittest.TestCase):
         self.assertFalse([n for n in files if n.startswith("crates/unused")])
         self.assertEqual(vendor_libs.run(check=True), 0)
 
+    def test_an_archive_with_the_same_members_is_left_alone(self) -> None:
+        """liblzma differs between machines: bytes are not compared, members are."""
+        self.pin(self.first, "lib-core")
+        vendor_libs.run()
+        a = self.repo / "third_party/lib/source.tar.xz"
+        with tarfile.open(a, "r:xz") as t:
+            items = [(m, t.extractfile(m).read() if m.isreg() else None) for m in t]
+        import io, lzma
+        buf = io.BytesIO()
+        with lzma.open(buf, "wb", preset=9 | lzma.PRESET_EXTREME, check=lzma.CHECK_CRC32) as xz, tarfile.open(fileobj=xz, mode="w", format=tarfile.GNU_FORMAT) as t:
+            for m, data in items:
+                t.addfile(m, io.BytesIO(data) if data is not None else None)
+        a.write_bytes(buf.getvalue())
+        other = a.read_bytes()
+        vendor_libs.run()
+        self.assertEqual(a.read_bytes(), other, "the machine's own compression is kept when the members are the same")
+        self.assertEqual(vendor_libs.run(check=True), 0)
+
+    def test_check_fails_when_the_archive_is_not_what_was_recorded(self) -> None:
+        self.pin(self.first, "lib-core")
+        vendor_libs.run()
+        a = self.repo / "third_party/lib/source.tar.xz"
+        with tarfile.open(a, "r:xz") as t:
+            items = [(m, t.extractfile(m).read() if m.isreg() else None) for m in t]
+        import io, lzma
+        with lzma.open(a, "wb") as xz, tarfile.open(fileobj=xz, mode="w") as t:
+            for m, data in items:
+                if m.name.endswith("core/src/lib.rs"):
+                    data = b"pub const NAME: &str = \"edited\";\n"
+                    m.size = len(data)
+                t.addfile(m, io.BytesIO(data) if data is not None else None)
+        self.assertEqual(vendor_libs.run(check=True), 1)
+        vendor_libs.run()
+        self.assertEqual(vendor_libs.run(check=True), 0)
+
+    def test_markers_and_untracked_files_of_a_checkout_are_not_carried(self) -> None:
+        """A cargo checkout has a root .cargo-ok upstream does not: the same revision must give the same members from any source."""
+        self.pin(self.second, "lib-core")
+        (self.lib / ".cargo-ok").write_text("{}")
+        (self.lib / "crates" / "core" / "stray.txt").write_text("x")
+        vendor_libs.run(given={"lib": str(self.lib)})
+        names = set(members(self.repo / "third_party/lib"))
+        self.assertNotIn(".cargo-ok", names)
+        self.assertNotIn("crates/core/stray.txt", names)
+        one = (self.repo / "third_party/lib/MEMBERS").read_text()
+        (self.repo / "third_party/lib/MEMBERS").unlink()
+        shutil.rmtree(self.repo / "third_party/lib")
+        vendor_libs.run()  # a fresh clone
+        self.assertEqual((self.repo / "third_party/lib/MEMBERS").read_text(), one)
+
+    def test_from_takes_the_checkout_of_each_vendor_by_name(self) -> None:
+        self.pin(self.second, "lib-core")
+        self.assertEqual(vendor_libs.run(given={"nope": str(self.lib)}), 1, "a name no [[vendor]] has is an error")
+        self.assertEqual(vendor_libs.run(given={"lib": str(self.lib)}), 0)
+        self.assertEqual(vendor_libs.run(check=True, given={"lib": str(self.lib)}), 0, "and the archive is compared to a fresh build of it")
+
+    def test_apply_refuses_a_copy_that_is_not_the_locked_revision(self) -> None:
+        self.pin(self.first, "lib-core")
+        vendor_libs.run()
+        self.pin(self.second, "lib-core")
+        with self.assertRaises(rebrand.BrandError):
+            rebrand.apply()
+
     def test_a_crate_the_revision_does_not_have_is_an_error(self) -> None:
         self.pin(self.second, "lib-core", "lib-unused")
         self.assertEqual(vendor_libs.run(), 1)
@@ -141,8 +213,9 @@ class Carried(unittest.TestCase):
     def test_sync_commits_the_refreshed_copy_apart_from_the_merge(self) -> None:
         self.pin(self.first, "lib-core")
         vendor_libs.run()
+        sync.refresh_vendor("v0.0.0")
         git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "carried")
+        git(self.repo, "commit", "-q", "-m", "carried", "--allow-empty")
         self.pin(self.second, "lib-core")  # what a merged upstream release does to Cargo.lock
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "merge")
@@ -150,7 +223,11 @@ class Carried(unittest.TestCase):
         self.assertEqual(moved, ["third_party/lib"])
         self.assertIn("Carried sources at the revisions upstream v9.9.9 pins", git(self.repo, "log", "-1", "--format=%s"))
         self.assertEqual((self.repo / "third_party/lib/REVISION").read_text().strip(), self.second)
+        self.assertIn("ATTRIBUTION.md", git(self.repo, "show", "--name-only", "--format=", "HEAD").split(), "the attribution is written again in the same commit")
+        self.assertIn(self.second, (self.repo / "ATTRIBUTION.md").read_text())
+        before = git(self.repo, "rev-parse", "HEAD")
         self.assertEqual(sync.refresh_vendor("v9.9.9"), [], "a second run finds nothing to do")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), before)
 
     def test_patch_entries_point_the_git_dependencies_into_the_copy(self) -> None:
         self.pin(self.first, "lib-core", "lib-kit")

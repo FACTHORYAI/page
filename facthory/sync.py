@@ -89,21 +89,27 @@ def merge(tag: str, name: str, removed: list[str]) -> list[str]:
 
 
 def refresh_vendor(tag: str) -> list[str]:
-    """After the merge: the carried copies at the revisions the merged Cargo.lock pins. The directories
-    that changed, committed on their own so the merge commit stays upstream's; none when they were current."""
+    """After the merge: the carried copies at the revisions the merged Cargo.lock pins, and the
+    attribution that names them. Committed on their own so the merge commit stays upstream's. An
+    archive is rewritten only when its members change (liblzma differs between machines), so a merge
+    that moves no revision commits nothing. The directories that changed; none when all were current."""
     import vendor_libs
 
     confs = vendor_libs.brand().get("vendor", [])
-    for conf in confs:
-        vendor_libs.vendor_one(conf, None, False)
-    dirs = [c["dir"] for c in confs]
-    if not dirs:
+    if not confs:
         return []
-    git("add", "-A", "--", *dirs)
+    moved = [c["dir"] for c in confs if vendor_libs.vendor_one(c, None, False)]
+    render = ROOT / "facthory" / "icons" / "render.py"
+    if not render.is_file():
+        raise RuntimeError(f"{render.relative_to(ROOT)} is missing: ATTRIBUTION.md cannot be written again")
+    r = subprocess.run([sys.executable, str(render), "--attribution"], cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"render.py --attribution failed: {(r.stderr or r.stdout).strip().splitlines()[-1:]}")
+    git("add", "-A", "--", *[c["dir"] for c in confs], ATTRIBUTION)
     if git("diff", "--cached", "--quiet", check=False).returncode == 0:
         return []
     git("commit", "--quiet", "-m", f"Carried sources at the revisions upstream {tag} pins")
-    return dirs
+    return moved
 
 
 def main() -> int:

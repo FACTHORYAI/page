@@ -202,6 +202,12 @@ ATTRIBUTION.md's Facthory block lists each copy with its revision.
 - `python3 facthory/vendor_libs.py` brings every copy to the revision `Cargo.lock` pins;
   `--check` fails when one is not at it. `facthory/sync.py merge` runs it after a merge and commits
   the result apart from the merge (`python3 facthory/test_vendor_libs.py` tests both).
+- `rebrand.py apply` checks the copies first (the revision is `Cargo.lock`'s, the archive is what its
+  `MEMBERS` says) and stops otherwise. `--check` does the same, and compares the archive to a fresh build
+  when a checkout is at hand; `--from NAME=DIR` names the checkout of each repository. An archive whose
+  members are unchanged is never rewritten (liblzma differs between machines).
+- Upstream-owned files Facthory changes, where a sync conflict is therefore expected: the
+  `nightly-source-contract` job's `if:` in `.github/workflows/packaging-lint.yml`. On such a conflict keep upstream's side and apply the change again.
 - Nothing in `third_party/` is edited. A mark in it is a token or a rule in `brand.toml`; tokens
   keep working across revisions, a rule that no longer matches fails the build (`optional = true`
   for the ones about text upstream may drop). A token with `code` takes that form in Rust code where
