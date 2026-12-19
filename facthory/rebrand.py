@@ -261,12 +261,25 @@ def drop_marked_placeholders(brand: dict, files: list[str]) -> None:
 
 def replace_in_rust(text: str, old: str, shown: str, code: str) -> str:
     """A token whose display form has a space ("Facthory Page") cannot name a Rust item: where the
-    word stands outside a string literal of its line (an enum variant, a type), it takes `code`."""
+    word stands outside a string literal of its line (an enum variant, a type), it takes `code`. In a
+    line comment it is prose, like a string (a generated file's comments are copied from a JSON that
+    the token writes with the space), unless an identifier goes on from it."""
     out, last = [], 0
     for m in re.finditer(re.escape(old), text):
         line = text[text.rfind("\n", 0, m.start()) + 1 : m.start()]
         in_string = len(re.findall(r'(?<!\\)"', line.replace("'\"'", ""))) % 2 == 1
-        out += [text[last : m.start()], shown if in_string else code]
+        in_comment = False
+        if not in_string:
+            at = line.find("//")
+            while at >= 0:
+                if len(re.findall(r'(?<!\\)"', line[:at].replace("'\"'", ""))) % 2 == 0:
+                    in_comment = True
+                    break
+                at = line.find("//", at + 2)
+            nxt = text[m.end() : m.end() + 1]
+            if in_comment and (nxt.isalnum() or nxt == "_"):
+                in_comment = False
+        out += [text[last : m.start()], shown if (in_string or in_comment) else code]
         last = m.end()
     return "".join(out) + text[last:]
 
@@ -432,16 +445,64 @@ def strip_allowed(text: str, allow: list[str]) -> str:
     return text
 
 
-def scan(name: str, text: str, forbid: list[str], allow: list[str]) -> list[str]:
+_CARRIED: frozenset[str] | None = None
+
+
+def carried_crates() -> frozenset[str]:
+    """The names (with `_` for `-`) of the crates of the carried sources, read from their archives
+    (vendor_libs.py): the crates a mark may be followed by without being one."""
+    global _CARRIED
+    if _CARRIED is None:
+        names: set[str] = set()
+        try:
+            brand = load()
+        except Exception:  # noqa: BLE001 - no brand.toml: nothing is carried
+            brand = {}
+        for v in brand.get("vendor", []):
+            archive = ROOT / v["dir"] / "source.tar.xz"
+            if not archive.is_file():
+                continue
+            with tarfile.open(archive, "r:xz") as tar:
+                for m in tar:
+                    if m.isreg() and m.name.endswith("/Cargo.toml"):
+                        try:
+                            n = tomllib.loads(tar.extractfile(m).read().decode("utf-8")).get("package", {}).get("name")
+                        except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+                            continue
+                        if n:
+                            names.add(n.replace("-", "_").lower())
+        _CARRIED = frozenset(names)
+    return _CARRIED
+
+
+def joins_another_string(lower: str, i: int, mark: str, carried: frozenset[str]) -> bool:
+    """A mark ending in `craft` that is followed by `_<name>` where `craft_<name>` is a carried crate is
+    the end of one string and the start of the next (a module path `craft_docx::read` after "…/office/word"):
+    binaries lay their strings side by side. Anything else after the mark is not."""
+    if not mark.endswith("craft"):
+        return False
+    after = lower[i + len(mark) : i + len(mark) + 80]
+    if not after.startswith("_"):
+        return False
+    tail = "craft" + after
+    for c in carried:
+        if c.startswith("craft_") and tail.startswith(c) and (len(tail) == len(c) or not (tail[len(c)].isalnum() or tail[len(c)] == "_")):
+            return True
+    return False
+
+
+def scan(name: str, text: str, forbid: list[str], allow: list[str], carried: frozenset[str] | None = None) -> list[str]:
     text = strip_allowed(text, allow)
     lower = text.lower()
     hits = []
     for f in forbid:
         start = 0
         while (i := lower.find(f.lower(), start)) >= 0:
+            start = i + len(f)
+            if joins_another_string(lower, i, f.lower(), carried if carried is not None else carried_crates()):
+                continue
             context = text[max(0, i - 40) : i + len(f) + 40].replace("\n", " ")
             hits.append(f"{name}: {f!r} in …{context}…")
-            start = i + len(f)
     return hits
 
 
