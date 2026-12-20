@@ -15,7 +15,7 @@ Files Facthory adds to upstream's tree, and nothing else:
 | `facthory/brand.toml` | The brand as data: names, app ids, links, publisher, the exact edits, the installer GUID namespace, the mark check |
 | `facthory/rebrand.py` | Applies `brand.toml` to a checkout (`apply`) and checks shipped files for upstream marks (`check`) |
 | `facthory/icons/page.svg` | The Facthory Page icon's glyph: with icons' `notepad-text` in its Chrome style (MIT, `LICENSE-withicons.txt`), recoloured; the source of the icon files, never edited |
-| `facthory/icons/page-macos.svg`, `facthory/icons/page-flat.svg`, `facthory/icons/page-layer.svg` | Written by `facthory/icons/fit.py` from that glyph: on Apple's grid (an 824 of 1024 tile, the glyph at about 75% of its width) for the `.icns`, free-form at 88% of the canvas, cut-outs transparent, for Windows, Linux and the scalable icon, and the glyph alone on a transparent canvas, at the same share of it, as the layer of the macOS 26 icon |
+| `facthory/icons/page-macos.svg`, `facthory/icons/page-flat.svg`, `facthory/icons/page-layer.svg`, `facthory/icons/page-layer-light.svg` | Written by `facthory/icons/fit.py` from that glyph: on Apple's grid (an 824 of 1024 tile, the glyph at about 75% of its width) for the `.icns`, free-form at 88% of the canvas, cut-outs transparent, for Windows, Linux and the scalable icon, and the glyph alone on a transparent canvas, at the same share of it, as the layer of the macOS 26 icon: `page-layer.svg` as it is (pale, for the dark appearance) and `page-layer-light.svg` with the colours of its gradients moved to the darker end of the same hue (for the light appearance) |
 | `facthory/icons/LICENSE-withicons.txt` | The glyph's MIT licence; `render.py` copies its text into `ATTRIBUTION.md`, which the packages ship |
 | `facthory/icons/fit.py` | Measures the glyph and fits it to each platform's icon frame (see Icons) |
 | `facthory/icons/render.py` | Renders the icon set (`facthory/icons/app-icon/`, committed: `.icns`, `.ico`, hicolor PNGs, the scalable icon, the Icon Composer bundle `<base>.icon` of the macOS 26 icon, and the Facthory mark for the About box in a light and a dark file) with resvg, and credits it in `ATTRIBUTION.md` |
@@ -39,7 +39,7 @@ Files Facthory adds to upstream's tree, and nothing else:
 | `.github/workflows/facthory-packages.yml` | Publishes those repositories on GitHub Pages: called by the release, or when a person publishes one |
 | `facthory/dmg/background.svg` | The disk image window, from upstream's, in our colours and with our name |
 | `facthory/update/facthory_update.rs` | The updater, copied into the app at build time (see Updates) |
-| `facthory/ui/facthory_logo.rs` | The About box's logo, copied into the app at build time: the mark on a light theme, the mono mark on a dark one (upstream's About box shows none) |
+| `facthory/ui/facthory_logo.rs` | The About box's logo: the mark on a light theme, the mono mark on a dark one. Not copied into the app since upstream 0.21, whose About box is a dialog of the craft libraries with no place for it; kept for when it has one |
 | `facthory/update/updates_ui.rs` | Replaces upstream's update window (`crates/ui-egui/src/updates_ui.rs`): Help's Check for Updates opens our latest release; upstream's updater is left out (see Updates) |
 | `.github/workflows/facthory-codeql.yml` | CodeQL for rust, python and actions, by hand only: writes SARIF without uploading it to code scanning and keeps it as the artifact `codeql-sarif` (14 days), so the findings of GitHub's default setup can be read |
 | `.github/workflows/facthory-fidelity.yml` | The fidelity corpus run: weekly, by hand, and on corpus changes; pass rates as the job summary |
@@ -183,6 +183,38 @@ sibling apps, upstream's domains and publisher) is left in the shipped text (`pa
 `assets/`, build scripts) or in the built binaries, outside the credits `brand.toml` allows.
 The branded build runs it on the release binaries.
 
+## Carried sources
+
+Upstream builds against git dependencies of its own organisation (craft-libs, and in some apps
+craft-ai-integrations or vectorcraft), whose source would otherwise never pass through the brand and
+whose strings (help texts, format identifiers, the other apps' names, panic locations) would reach
+our binaries under upstream's names. `third_party/<repository>/source.tar.xz` carries each one **unmodified**
+(one deterministic archive, so thousands of upstream's files do not sit in front of every tool that reads
+the repository), at the revision `Cargo.lock` pins, with its `REVISION`, licence and notice files beside
+it; `rebrand.py` unpacks it into `src/` and builds against it (`[[vendor]]` in `brand.toml`):
+the `[patch]` entries that name the repository's git address point into the copy, and the same
+tokens and rules brand it like the rest of the tree. The copy is the crates a build uses and the crates
+those name as dependencies of any kind (cargo loads their manifests with the repository's
+workspace), plus the repository's root files and its `licenses/` (licences, NOTICE, ATTRIBUTION.md).
+Every crate in them is MIT OR Apache-2.0 (the vendored libraries inside keep their own notices);
+ATTRIBUTION.md's Facthory block lists each copy with its revision.
+
+- `python3 facthory/vendor_libs.py` brings every copy to the revision `Cargo.lock` pins;
+  `--check` fails when one is not at it. `facthory/sync.py merge` runs it after a merge and commits
+  the result apart from the merge (`python3 facthory/test_vendor_libs.py` tests both).
+- `rebrand.py apply` checks the copies first (the revision is `Cargo.lock`'s, the archive is what its
+  `MEMBERS` says) and stops otherwise. `--check` does the same, and compares the archive to a fresh build
+  when a checkout is at hand; `--from NAME=DIR` names the checkout of each repository. An archive whose
+  members are unchanged is never rewritten (liblzma differs between machines).
+- Upstream-owned files Facthory changes, where a sync conflict is therefore expected: the
+  `nightly-source-contract` job's `if:` in `.github/workflows/packaging-lint.yml`. On such a conflict keep upstream's side and apply the change again.
+- Nothing in `third_party/` is edited. A mark in it is a token or a rule in `brand.toml`; tokens
+  keep working across revisions, a rule that no longer matches fails the build (`optional = true`
+  for the ones about text upstream may drop). A token with `code` takes that form in Rust code where
+  the word is not inside a string ("Facthory Page" in a string, `FacthoryPage` as a name).
+- Data checkouts (craft-fonts, craft-i18n) are fonts and language tables; the strings of craft-i18n
+  that ship are branded through `[i18n]`.
+
 ## Upstream sync
 
 `.github/workflows/upstream-sync.yml` runs as the GitHub App **facthory-office-sync**
@@ -238,7 +270,7 @@ glyph is never redrawn or recoloured. Which macOS shows what:
 | macOS 11 to 15 | `CFBundleIconFile` → `Contents/Resources/<name>.icns` | one icon, the light tile, always: those systems have no per-appearance app icons, so a white tile in a dark Dock cannot be fixed there by any file |
 
 What ships: `facthory/icons/app-icon/facthorypage.icon/` (written by `render.py`: `icon.json` with the light fill, the
-dark fill and one layer, `Assets/facthorypage-layer.png`, the glyph alone on a transparent canvas) is copied to
+dark fill and one layer whose glyph has an image per appearance, `Assets/facthorypage-layer-light.png` (the glyph in the darker variation of its colours, for the white tile) and `Assets/facthorypage-layer-dark.png` (the glyph as it is, pale, for the dark tile), each the glyph alone on a transparent canvas; the layer names them only in `image-name-specializations`, with no `image-name`, because Xcode 27.3's `ictool` and `actool` ignore the specializations when it is there) is copied to
 `assets/app-icon/` with the rest of the set. `packaging/macos/package.sh` calls `facthory/appicon.py build` (a rule
 in `brand.toml`) after the bundle's files are in place and before it is signed: it selects Xcode 26.0.1 (the
 `macos-15` image has it beside its default 16.4), runs `actool` as Tauri's bundler does with

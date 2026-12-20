@@ -15,6 +15,20 @@ name = "WordCraft"
 team = "ArtCraft team"
 repository = "https://github.com/storytold/wordcraft"
 
+# Upstream's git dependencies whose source is carried in this repository (facthory/vendor_libs.py: an archive each,
+# unmodified, at the revision Cargo.lock pins). rebrand.py unpacks it, builds against it through `[patch]`
+# path entries and brands it like the rest, so no mark of the library reaches what ships. Its licences,
+# NOTICE and ATTRIBUTION files are never touched (skip above).
+[[vendor]]
+url = "https://github.com/storytold/craft-libs"
+dir = "third_party/craft-libs"
+licence = "MIT OR Apache-2.0"
+
+[[vendor]]
+url = "https://github.com/storytold/craft-ai-integrations"
+dir = "third_party/craft-ai-integrations"
+licence = "MIT OR Apache-2.0"
+
 [icon]
 # The glyph is page.svg, unchanged; facthory/icons/fit.py places it: page-macos.svg (Apple's grid), page-flat.svg
 # (Windows, Linux, the scalable icon) and page-layer.svg (the layer of the macOS 26 appearance-aware icon).
@@ -25,6 +39,7 @@ svg = "page-flat.svg"
 base = "facthorypage"
 macos_svg = "page-macos.svg"
 layer_svg = "page-layer.svg"
+layer_light_svg = "page-layer-light.svg"
 author = "with icons contributors; recoloured by Bandpey GmbH"
 source = "`notepad-text` in with icons' Chrome style (https://github.com/withevergrow/withicons at 996cc78), recoloured to the Page colours"
 licence = "MIT"
@@ -89,7 +104,7 @@ licence = "MIT"
 
 [files]
 # Never touched: upstream's licences and notices stay exactly as written (Apache-2.0 §4).
-skip = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", ".github"]
+skip = ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", ".github", "third_party/*/LICENSE*", "third_party/*/NOTICE", "third_party/*/ATTRIBUTION.md", "third_party/*/src/licenses/*"]
 # Credit files: only tokens marked credits = true (ids, paths, URLs) apply, so upstream's authors
 # keep their credit while the paths they name follow the renames.
 credits = ["ATTRIBUTION.md", "contributors"]
@@ -98,59 +113,73 @@ delete = ["docs/brand"]
 # Authorship lines the tokens would otherwise turn into a false credit: upstream's data files
 # (the spelling supplements, embedded in the app) say who wrote them.
 keep = [
+  # The credit to upstream stays as written, which the ArtCraft token would turn into ours.
+  "ArtCraft Team",
+  "ArtCraft team",
   "Written by WordCraft contributors",
-  # The environment variable craft-proof (a build input we can't edit) reads for a folder of
-  # Hunspell dictionaries; the app's help names the variable that works.
-  "WORDCRAFT_DICTIONARIES",
 ]
 
 # ---------------------------------------------------------------------------------------------
 # Rules before the tokens, on upstream's text. Each fails the build when upstream moves it.
 
 [[rule]]
-why = "ProgIDs, the AppDir and other dotted names cannot take the space in the display name"
-files = ["packaging/*", "apps/*"]
+why = "The carried sources (third_party/) keep their own attribution files; `cargo xtask assets` asks ATTRIBUTION.md for rows of this repository's files, not for theirs"
+files = "xtask/src/assets.rs"
+find = "pub fn is_asset(path: &str) -> bool {\n"
+replace = "pub fn is_asset(path: &str) -> bool {\n    if path.starts_with(\"third_party/\") {\n        return false;\n    }\n"
+count = 1
+
+# `optional = true`: no match is fine (a rule that is about what upstream may or may not say).
+[[rule]]
+why = "Comments in the root manifest that name upstream's repositories do not ship, and name them"
+files = "Cargo.toml"
+regex = true
+find = '(?m)^[ \t]*#[^\n]*storytold[^\n]*\n'
+replace = ""
+optional = true
+
+[[rule]]
+why = "The CLI's feature report links upstream's RFC repository; the report says what it counts without the link"
+files = "apps/wordcraft-cli/src/main.rs"
+find = "**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): "
+replace = "**Headless: "
+count = 1
+
+[[rule]]
+why = "ProgIDs, the AppDir and other dotted names cannot take the space in the display name (also in the code and the carried sources: a raw string of XML cannot be told from code by the tokens)"
+files = ["packaging/*", "apps/*", "crates/*", "third_party/*"]
 find = 'WordCraft\.(?=[A-Z])'
 replace = 'FacthoryPage.'
 regex = true
 
 [[rule]]
-why = "Settings › Default apps takes the registered name URL-encoded"
-files = "apps/wordcraft/src/default_apps.rs"
-find = "registeredAppMachine=WordCraft"
-replace = "registeredAppMachine=Facthory%20Page"
-count = 2
-
-[[rule]]
 why = "The ArtCraft Discord becomes our issue tracker: About link"
-files = "crates/ui-egui/src/dialogs/dispatch.rs"
+files = "crates/ui-egui/src/credits.rs"
 find = 'tl!("Join us on Discord: discord.gg/artcraft")'
 replace = 'tl!("Report a problem: github.com/FACTHORYAI/page/issues")'
 count = 1
 
 [[rule]]
-why = "The title-bar community pill: help, hidden by default"
-files = "crates/ui-egui/src/chrome.rs"
+why = "The title-bar community pill: help, hidden by default (upstream moved it to chrome/title_bar.rs, with its own icon)"
+files = "crates/ui-egui/src/chrome/title_bar.rs"
 find = 'tl!("Join the ArtCraft community on Discord")'
 replace = 'tl!("Get help or report a problem")'
 count = 1
 
 [[rule]]
-files = "crates/ui-egui/src/chrome.rs"
-find = 'tl!\("Discord"\),(\s+medium\(11\.5\))'
-replace = 'tl!("Help"),\1'
-regex = true
-count = 1
+files = "crates/ui-egui/src/chrome/title_bar.rs"
+find = 'tl!("Discord")'
+replace = 'tl!("Help")'
+count = 2
 
 [[rule]]
-files = "crates/ui-egui/src/chrome.rs"
-find = '"discord",(\s+t\.on_accent,)'
-replace = '"help",\1'
-regex = true
-count = 1
+files = "crates/ui-egui/src/chrome/title_bar.rs"
+find = 'IconId::new("discordPill")'
+replace = 'crate::icons::spec("help")'
+count = 2
 
 [[rule]]
-files = "crates/ui-egui/src/lib.rs"
+files = "crates/ui-egui/src/prefs.rs"
 find = "show_discord: true,"
 replace = "show_discord: false,"
 count = 1
@@ -158,15 +187,17 @@ count = 1
 [[rule]]
 why = "Help tab: the Community Discord button"
 files = "crates/ui-egui/src/ribbon/review.rs"
-find = '"discord", "Community\nDiscord", "ui.discord"'
-replace = '"help", "Help and\nFeedback", "ui.discord"'
+find = '''.label(tl!("Community\nDiscord").to_string())
+            .icon(IconId::new("discord"))'''
+replace = '''.label(tl!("Help and\nFeedback").to_string())
+            .icon(crate::icons::spec("help"))'''
 count = 1
 
 [[rule]]
 why = "File backstage: the Discord community entry"
 files = "crates/ui-egui/src/backstage.rs"
-find = '("Discord community", "discord")'
-replace = '("Help and feedback", "discord")'
+find = 'label("Discord community")'
+replace = 'label("Help and feedback")'
 count = 1
 
 [[rule]]
@@ -181,7 +212,7 @@ count = 1
 why = "The spelling list drops ArtCraft"
 files = "craft-i18n/language-data/en-us/en-extra.txt"
 i18n = true
-find = '^artcraft\n'
+find = '(?m)^artcraft\n'
 replace = ""
 regex = true
 count = 1
@@ -190,7 +221,7 @@ count = 1
 why = "The spelling list drops WordCraft"
 files = "craft-i18n/language-data/en-us/en-extra.txt"
 i18n = true
-find = '^wordcraft\n'
+find = '(?m)^wordcraft\n'
 replace = ""
 regex = true
 count = 1
@@ -199,34 +230,13 @@ count = 1
 why = "The spelling list knows Facthory, in its sorted place"
 files = "craft-i18n/language-data/en-us/en-extra.txt"
 i18n = true
-find = '^facebook\n'
+find = '(?m)^facebook\n'
 replace = "facebook\nfacthory\n"
 regex = true
 count = 1
 
-[[rule]]
-why = "macOS: the CLI goes inside the app, beside the app's own executable, so a Facthory agent finds the MCP server where the app is installed (W5); the Windows and Linux installers already carry it"
-files = "packaging/macos/package.sh"
-find = '''
-cp "$WORK/bin/wordcraft" "$APP/Contents/MacOS/WordCraft"
-'''
-replace = '''
-cp "$WORK/bin/wordcraft" "$APP/Contents/MacOS/WordCraft"
-cp "$WORK/bin/wordcraft-cli" "$APP/Contents/MacOS/wordcraft-cli"
-'''
-count = 1
-
-[[rule]]
-why = "... signed with the hardened runtime before the bundle, as nested code is"
-files = "packaging/macos/package.sh"
-find = '''
-sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/WordCraft"
-'''
-replace = '''
-sign --options runtime "$APP/Contents/MacOS/wordcraft-cli"
-sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/WordCraft"
-'''
-count = 1
+# macOS: upstream's package.sh now puts the CLI inside the app beside the app's own executable and
+# signs it first (it did neither at 0.18), so the two rules that did that are gone.
 
 [[rule]]
 why = "Windows: the installer's suite folder (Programs\\ArtCraft\\<app>, Program Files\\ArtCraft\\<app>) is ours, and the installer's own policy check expects the same name"
@@ -267,31 +277,99 @@ replace = """
 """
 count = 1
 
-# A test of the community button expects it on by default and under upstream's label; the
-# branded build has it off by default and calls it Help and feedback.
+# Tests of the community button look for it under upstream's label and set it on or off themselves
+# (upstream's tests/chrome.rs, chrome/tests.rs and tests.rs); the branded build calls it Help (title
+# bar) and Help and feedback (File page's link).
 [[rule]]
-why = "The community-button test turns it on itself, under our label"
-files = "crates/ui-egui/src/tests.rs"
-find = '''    let mut a = app();
-    a.run("ui.backstage", json!({"value": true})).unwrap();
-    let mut h = harness(a);
-    h.run_steps(2);
-    assert!(h.query_by_label("Discord community").is_some(), "the community link shows by default");
+why = "A test says the stable About box has no link to upstream's issue tracker; ours is the issue tracker (where the Discord link was) in every window"
+files = "crates/ui-egui/src/credits.rs"
+find = '''        let stable = super::about_info_for(LaunchIdentity::Stable, Some(COMMIT));
+        assert!(!stable.links.iter().any(|link| link.url == "https://github.com/storytold/wordcraft/issues"));
 '''
-replace = '''    let mut a = app();
-    a.ui.show_discord = true;
-    a.run("ui.backstage", json!({"value": true})).unwrap();
-    let mut h = harness(a);
-    h.run_steps(2);
-    assert!(h.query_by_label("Help and feedback").is_some(), "the community link shows when the button is on");
+replace = ""
+count = 1
+
+[[rule]]
+why = "A test of the File page's footer wants the community link, which ours hides by default"
+files = "crates/ui-egui/src/backstage/tests.rs"
+find = '''    let discord = h.get_by_label("Discord community").rect();
+    assert!(discord.max.y <= about.min.y + 1.0, "the community link is above About: {discord:?} {about:?}");
+'''
+replace = ""
+count = 1
+
+[[rule]]
+why = "A test looks for the status bar's page button by 'Page ', which our name ('Facthory Page User' on the avatar) also contains"
+files = "crates/ui-egui/src/chrome/tests.rs"
+find = '''        h.query_all(By::new().role(Role::Button).label_contains("Page "))
+            .next()
+'''
+replace = '''        h.query_all(By::new().role(Role::Button).label_contains("Page "))
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Page ")))
 '''
 count = 1
 
 [[rule]]
-why = "... and the off state looks for our label"
+why = "The community-button tests look for our labels"
+files = "crates/ui-egui/src/tests/chrome.rs"
+find = 'const DISCORD_TITLE_NAME: &str = "Discord";'
+replace = 'const DISCORD_TITLE_NAME: &str = "Help";'
+count = 1
+
+[[rule]]
+files = "crates/ui-egui/src/tests/chrome.rs"
+find = 'const DISCORD_LINK_NAME: &str = "Discord community";'
+replace = 'const DISCORD_LINK_NAME: &str = "Help and feedback";'
+count = 1
+
+[[rule]]
+why = "Upstream's test of the two Discord icons (the title-bar pill's single ink, the ribbon button's accent ink): ours show the help icon, which has neither"
+files = "crates/ui-egui/src/chrome/tests.rs"
+find = '''(?s)/// #7445: the title bar's Discord community button uses.*?\n\}\n\n'''
+replace = ""
+regex = true
+count = 1
+
+[[rule]]
+files = "crates/ui-egui/src/chrome/tests.rs"
+find = '"Discord"'
+replace = '"Help"'
+count = 3
+
+[[rule]]
+why = "The title bar's community button is hidden by default here, so the avatar's neighbour is not in the default title bar"
 files = "crates/ui-egui/src/tests.rs"
-find = 'assert!(h.query_by_label("Discord community").is_none(), "the backstage link honors the same setting");'
-replace = 'assert!(h.query_by_label("Help and feedback").is_none(), "the backstage link honors the same setting");'
+find = '''        (Role::Button, "Discord"),
+'''
+replace = ""
+count = 1
+
+[[rule]]
+why = "Our title-bar button is named Help, as the ribbon's Help tab is: the test looks for the button"
+files = "crates/ui-egui/src/tests/chrome.rs"
+find = "h.query_by_label(DISCORD_TITLE_NAME).is_some()"
+replace = "h.query_by_role_and_label(egui::accesskit::Role::Button, DISCORD_TITLE_NAME).is_some()"
+count = 1
+
+[[rule]]
+why = "Upstream's test of the title-bar pill's accent fill and ink (#7311): ours is the help button, with neither"
+files = "crates/ui-egui/src/chrome/tests.rs"
+find = '''(?s)/// #7311: the title bar's Discord community button keeps.*?\n\}\n\n'''
+replace = ""
+regex = true
+count = 1
+
+[[rule]]
+why = "A background window asks for no frame to blink the caret: after the first frames, which in this build still ask for one (a delay of 100 ms) before they settle"
+files = "crates/ui-egui/src/canvas/tests.rs"
+find = '''    for _ in 0..3 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page keeps the keyboard focus");'''
+replace = '''    for _ in 0..40 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.focused(&ctx), "the page keeps the keyboard focus");'''
 count = 1
 
 # A PDF test pins the hash of an export, whose Creator and Producer name the app.
@@ -391,6 +469,20 @@ fn app_icon() -> Option<egui::IconData> {
 '''
 count = 1
 
+[[rule]]
+why = "A build comment of the macOS script names upstream's launcher"
+files = "packaging/macos/package.sh"
+find = "ArtCraft Launcher offers WordCraft to AI agents"
+replace = "AI agents' launchers offer WordCraft to them"
+count = 1
+
+[[rule]]
+why = "The flatpak script's pattern for upstream's nightly id (escaped dots, so no token matches it); only the nightly flavour uses it"
+files = "packaging/linux/flatpak-bundle.sh"
+find = 'ai\.storyteller\.wordcraft'
+replace = 'com\.facthory\.page'
+count = 1
+
 # Notarization with the App Store Connect API key of Bandpey GmbH's other releases, not an Apple
 # account's app-specific password: package.sh reads the key's file, id and issuer (the release
 # workflow writes the .p8 under $RUNNER_TEMP, mode 600, and removes it again).
@@ -450,12 +542,20 @@ count = 1
 [[rule]]
 why = "No self-update helper of upstream's flow at start"
 files = "apps/wordcraft/src/main.rs"
-find = "    // Windows: the update helper is a copy of this program started with `--finish-update`.\n    #[cfg(windows)]\n    if let Some(result) = craft_update::self_update::finish(&wordcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>()) {\n        std::process::exit(i32::from(result.is_err()));\n    }\n"
+find = '''    // Windows: the update helper is a copy of this program started with `--finish-update`.
+    // A Nightly never updates itself: the Launcher owns its updates.
+    #[cfg(windows)]
+    if !launch_profile::current().is_nightly()
+        && let Some(result) = craft::update::self_update::finish(&wordcraft_ui_egui::UPDATE_APP, &arguments)
+    {
+        std::process::exit(i32::from(result.is_err()));
+    }
+'''
 replace = ""
 count = 1
 
 [[rule]]
-why = "... nor upstream's description of its app for craft-update"
+why = "... nor upstream's description of its app for the updater"
 files = "crates/ui-egui/src/lib.rs"
 find = '''(?s)/// WordCraft as craft-update knows it.*?\n};\n\n'''
 replace = ""
@@ -470,18 +570,20 @@ replace = "                app.disable_self_update();\n                facthory_
 count = 1
 
 [[rule]]
-why = "... and no craft-update dependency"
-files = ["apps/wordcraft/Cargo.toml", "crates/ui-egui/Cargo.toml"]
-find = "craft-update = { workspace = true }\n"
-replace = ""
-count = 2
+why = "... and not the updater of the craft facade (it carries a TLS stack): ui-egui builds it without the update feature"
+files = "crates/ui-egui/Cargo.toml"
+find = 'craft = { workspace = true, features = ["dialogs", "update"] }'
+replace = 'craft = { workspace = true, features = ["dialogs"] }'
+count = 1
 
 [[rule]]
-why = "... in the workspace either"
-files = "Cargo.toml"
-find = '^craft-update = \{ git = "https://github.com/storytold/craft-libs".*\n'
+why = "... and the app's Windows helper dependency, which only the updater's helper used"
+files = "apps/wordcraft/Cargo.toml"
+find = '''# The update helper: a copy of this program started with `--finish-update`
+# (`craft::update::self_update::finish`).
+craft = { workspace = true, features = ["update"] }
+'''
 replace = ""
-regex = true
 count = 1
 
 # The interface catalogs (craft-i18n, [i18n] below): the same changes as the code's rules above,
@@ -619,6 +721,7 @@ to = "FACTHORY_PAGE"
 [[token]]
 from = "WordCraft"
 to = "Facthory Page"
+code = "FacthoryPage"
 
 [[token]]
 from = "Wordcraft"
@@ -645,18 +748,18 @@ files = ["packaging/windows/*.wxs", "packaging/windows/install-policy.json"]
 [[rule]]
 phase = "after"
 why = "About: who makes it and what it is based on (brand licence: plain-text credit allowed)"
-files = "crates/ui-egui/src/dialogs/dispatch.rs"
+files = "crates/ui-egui/src/credits.rs"
 find = 'A free, open-source word processor written from scratch in Rust.\nPart of the Crafting Apps from the ArtCraft team.'
 replace = 'A free, open-source word processor from Facthory.\nBased on WordCraft by the ArtCraft team.'
-count = 1
+count = 2
 
 [[rule]]
 phase = "after"
 why = "About: our copyright, then upstream's, which the licence requires us to keep"
-files = "crates/ui-egui/src/dialogs/dispatch.rs"
+files = "crates/ui-egui/src/credits.rs"
 find = "MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the Facthory Page contributors."
 replace = "MIT OR Apache-2.0. Copyright (c) 2026 Bandpey GmbH. Based on WordCraft, copyright (c) 2026 ArtCraft Team and the WordCraft contributors."
-count = 1
+count = 2
 
 [[rule]]
 phase = "after"
@@ -674,23 +777,9 @@ find = '^(\| `assets/app-icon/(?!facthory[a-z]+-logo-)[^`]+` \|).*$'
 replace = '\1 with icons contributors; recoloured by Bandpey GmbH | `notepad-text` from with icons (Chrome style), recoloured (`facthory/icons/page.svg`; on a tile for macOS, `facthory/icons/page-macos.svg`), rendered by `facthory/icons/render.py` | MIT | Facthory Page app icon |'
 regex = true
 
-# Facthory's mark in the About box (facthory/ui/facthory_logo.rs, copied below), which upstream's
-# shows as text only: its module, and one call before the app's name.
-[[rule]]
-phase = "after"
-why = "The About box's logo: its module"
-files = "crates/ui-egui/src/lib.rs"
-find = "pub mod updates_ui;\n"
-replace = "pub mod updates_ui;\nmod facthory_logo;\n"
-count = 1
-
-[[rule]]
-phase = "after"
-why = "The About box's logo: drawn above the name, the mark of the window's theme"
-files = "crates/ui-egui/src/dialogs/dispatch.rs"
-find = "        _ => {\n            ui.label(egui::RichText::new(tl!(\"Facthory Page\")).font(semibold(22.0)));\n"
-replace = "        _ => {\n            crate::facthory_logo::show(ui);\n            ui.label(egui::RichText::new(tl!(\"Facthory Page\")).font(semibold(22.0)));\n"
-count = 1
+# Facthory's mark in the About box is not applied since upstream 0.21: the About box is a dialog of
+# the craft libraries (`HostedAbout`, crates/ui-patterns), which draws no logo of ours above the name;
+# facthory/ui/facthory_logo.rs stays in the patch set, unused, until the dialog offers a place for it.
 
 # The updater (facthory/update/facthory_update.rs, copied below): its module and its calls from
 # main.rs. It needs no dependency the app lacks.
@@ -704,34 +793,26 @@ count = 1
 
 [[rule]]
 phase = "after"
-why = "The updater starts with the window, in runs that keep preferences"
+why = "The updater starts with the window, in runs that keep preferences, once `disable` had its say (the branch of a stable window that turns the check on)"
 files = "apps/facthorypage/src/main.rs"
-find = "            app.watch_desktop_theme(&cc.egui_ctx);\n"
-replace = "            app.watch_desktop_theme(&cc.egui_ctx);\n            facthory_update::start(\"Facthory Page\", facthorypage_control_key::settings_dir().filter(|_| prefs_enabled()));\n"
+find = "                facthory_update::disable();\n            }\n"
+replace = "                facthory_update::disable();\n            }\n            facthory_update::start(\"Facthory Page\", facthorypage_control_key::settings_dir().filter(|_| prefs::enabled()));\n"
 count = 1
 
 [[rule]]
 phase = "after"
 why = "The updater's notice"
 files = "apps/facthorypage/src/main.rs"
-find = "        self.0.ui(ui);\n"
-replace = "        self.0.ui(ui);\n        facthory_update::ui(ui.ctx());\n"
+find = "        self.app.ui(ui);\n"
+replace = "        self.app.ui(ui);\n        facthory_update::ui(ui.ctx());\n"
 count = 1
 
 [[rule]]
 phase = "after"
-why = "A downloaded update installs as the app quits"
+why = "A downloaded update installs as the app quits: `finish` runs however the window closes, macOS's terminate included, once the preferences are flushed"
 files = "apps/facthorypage/src/main.rs"
-find = "        save_prefs(&self.0);\n"
-replace = "        save_prefs(&self.0);\n        facthory_update::on_exit();\n"
-count = 1
-
-[[rule]]
-phase = "after"
-why = "... and as macOS quits it, which skips on_exit"
-files = "apps/facthorypage/src/main.rs"
-find = "    save_prefs(app);\n"
-replace = "    save_prefs(app);\n    facthory_update::on_exit();\n"
+find = "        if !launch_profile::current().is_nightly() {\n            self.app.start_pending_update();\n        }\n"
+replace = "        if !launch_profile::current().is_nightly() {\n            self.app.start_pending_update();\n        }\n        facthory_update::on_exit();\n"
 count = 1
 
 # ---------------------------------------------------------------------------------------------
@@ -757,10 +838,6 @@ new_key = "MIT OR Apache-2.0. Copyright (c) 2026 Bandpey GmbH. Based on WordCraf
 # Upstream's update window, without its updater (facthory/update/updates_ui.rs).
 from = "update/updates_ui.rs"
 to = "crates/ui-egui/src/updates_ui.rs"
-
-[[copy]]
-from = "ui/facthory_logo.rs"
-to = "crates/ui-egui/src/facthory_logo.rs"
 
 [[copy]]
 from = "update/facthory_update.rs"
@@ -800,10 +877,198 @@ data = ["language-data/en-us/en-extra.txt"]
 # ---------------------------------------------------------------------------------------------
 # `rebrand.py check`: no upstream mark in what ships, except the credits above.
 
+# ---------------------------------------------------------------------------------------------
+# Carried upstream sources (third_party/, facthory/vendor_libs.py) are branded by these same tokens,
+# so they hold the names of upstream's other apps and of its launcher too: the Craft suite's apps
+# become Facthory's (Page, Grid, Deck) and the others ones named alike, one word each, so no list of
+# apps, theme key or profile name ends up with two entries of one name.
+
+[[token]]
+from = "GRIDCRAFT"
+to = "FACTHORY_GRID"
+
+[[token]]
+from = "GridCraft"
+to = "Facthory Grid"
+code = "FacthoryGrid"
+
+[[token]]
+from = "Gridcraft"
+to = "FacthoryGrid"
+
+[[token]]
+from = "gridcraft"
+to = "facthorygrid"
+
+[[token]]
+from = "DECKCRAFT"
+to = "FACTHORY_DECK"
+
+[[token]]
+from = "DeckCraft"
+to = "Facthory Deck"
+code = "FacthoryDeck"
+
+[[token]]
+from = "Deckcraft"
+to = "FacthoryDeck"
+
+[[token]]
+from = "deckcraft"
+to = "facthorydeck"
+
+[[token]]
+from = "PHOTOCRAFT"
+to = "FACTHORY_PHOTO"
+
+[[token]]
+from = "PhotoCraft"
+to = "Facthory Photo"
+code = "FacthoryPhoto"
+
+[[token]]
+from = "Photocraft"
+to = "FacthoryPhoto"
+
+[[token]]
+from = "photocraft"
+to = "facthoryphoto"
+
+[[token]]
+from = "FILMCRAFT"
+to = "FACTHORY_FILM"
+
+[[token]]
+from = "FilmCraft"
+to = "Facthory Film"
+code = "FacthoryFilm"
+
+[[token]]
+from = "Filmcraft"
+to = "FacthoryFilm"
+
+[[token]]
+from = "filmcraft"
+to = "facthoryfilm"
+
+[[token]]
+from = "EFFECTCRAFT"
+to = "FACTHORY_EFFECT"
+
+[[token]]
+from = "EffectCraft"
+to = "Facthory Effect"
+code = "FacthoryEffect"
+
+[[token]]
+from = "Effectcraft"
+to = "FacthoryEffect"
+
+[[token]]
+from = "effectcraft"
+to = "facthoryeffect"
+
+[[token]]
+from = "LIGHTCRAFT"
+to = "FACTHORY_LIGHT"
+
+[[token]]
+from = "LightCraft"
+to = "Facthory Light"
+code = "FacthoryLight"
+
+[[token]]
+from = "Lightcraft"
+to = "FacthoryLight"
+
+[[token]]
+from = "lightcraft"
+to = "facthorylight"
+
+[[token]]
+from = "DESIGNCRAFT"
+to = "FACTHORY_DESIGN"
+
+[[token]]
+from = "DesignCraft"
+to = "Facthory Design"
+code = "FacthoryDesign"
+
+[[token]]
+from = "Designcraft"
+to = "FacthoryDesign"
+
+[[token]]
+from = "designcraft"
+to = "facthorydesign"
+
+[[token]]
+from = "VECTORCRAFT"
+to = "FACTHORY_VECTOR"
+
+[[token]]
+from = "VectorCraft"
+to = "Facthory Vector"
+code = "FacthoryVector"
+
+[[token]]
+from = "Vectorcraft"
+to = "FacthoryVector"
+
+[[token]]
+from = "vectorcraft"
+to = "facthoryvector"
+
+[[token]]
+from = "PDFCRAFT"
+to = "FACTHORY_PDF"
+
+[[token]]
+from = "PdfCraft"
+to = "Facthory PDF"
+code = "FacthoryPDF"
+
+[[token]]
+from = "PDFCraft"
+to = "Facthory PDF"
+code = "FacthoryPDF"
+
+[[token]]
+from = "Pdfcraft"
+to = "FacthoryPdf"
+
+[[token]]
+from = "pdfcraft"
+to = "facthorypdf"
+
+# The launcher and the team's other names: Facthory has no launcher, so what names it names Facthory.
+[[token]]
+from = "ArtCraft Launcher"
+to = "Facthory"
+
+[[token]]
+from = "getartcraft"
+to = "facthory"
+
+[[token]]
+from = "ARTCRAFT"
+to = "FACTHORY"
+
+[[token]]
+from = "ArtCraft"
+to = "Facthory"
+
+[[token]]
+from = "artcraft"
+to = "facthory"
+
+
 [check]
 paths = ["packaging", "assets", "apps/*/build.rs", "apps/*/index.html", "Cargo.toml"]
 # Developer notes and scripts under packaging/ do not ship.
-exclude = ["*/tests/*", "*.png", "*.ico", "*.icns", "*.md", "*.py"]
+exclude = ["*/tests/*", "*.png", "*.ico", "*.icns", "*.md", "*.py", "packaging/*nightly*"]
+# ... and upstream's Nightly channel (packaging/*nightly*: its scripts name the ArtCraft Launcher and
+# the sibling apps; Facthory has no Nightly, and nothing of it ships).
 # These also keep upstream's updater out: its feeds are its repositories (storytold/<app>) and
 # its ids ai.storyteller.<app>, and it names the ArtCraft Launcher, so a build that links it
 # again fails here (it did: craft-update, upstream releases of 2026-10).
@@ -823,21 +1088,11 @@ allow = [
   'Released into the public domain (CC0-1.0) by the DesignCraft contributors.',
   # Build input used unmodified (Cargo git dependency), not a product surface.
   'https://github.com/storytold/craft-libs',
-  "craft-proof is storytold/craft-libs main",
-  # craft-proof (craft-libs, a build input we can't edit) names the folder it reads dictionaries from
-  # and credits the English word supplement's authors in the language data window.
-  'WORDCRAFT_DICTIONARIES',
-  'wordcraftdictionaries',
-  # The same crate's dictionary folders on Windows and macOS (one string in the binary, with the
-  # path separators stripped by the scan): …/WordCraft/dictionaries, beside LibreOffice's.
-  'LibreOfficeshareextensionsWordCraftdictionaries',
-  'WordCraftdictionaries',
-  'Application SupportWordCraftdictionaries',
-  'Library/Application Support/WordCraft/dictionaries',
-  'WordCraft/dictionaries',
-  'is written by WordCraft contributors and licensed MIT OR Apache-2.0.',
+  'https://github.com/storytold/craft-ai-integrations',
   # An English word in the Hunspell dictionaries embedded from craft-i18n, not a mark.
   'storyteller/MS',
+  # String tables put a name that ends in "grid" before the paths of the craft_ui crates (Grid + craft_ui_widgets).
+  'Gridcraft_ui', 'gridcraft_ui',
   # Upstream's forks of egui and winit (Cargo git dependencies), and the translations the
   # Flatpak recipe checks out: build inputs used unmodified.
   'https://github.com/storytold/egui.git',

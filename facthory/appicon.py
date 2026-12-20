@@ -88,9 +88,17 @@ def check_source(icon: Path) -> dict:
     if not layers:
         raise AppIconError(f"{manifest}: no layer")
     for layer in layers:
-        name = layer.get("image-name")
-        if not name or not (icon / "Assets" / name).is_file():
-            raise AppIconError(f"{manifest}: layer {layer.get('name')!r} names {name!r}, which is not in {icon / 'Assets'}")
+        # A layer's image is `image-name`, or, per appearance, `image-name-specializations` (the form Icon Composer writes
+        # when the appearances have images of their own: the default's has no `appearance`).
+        specs = layer.get("image-name-specializations") or []
+        names = [layer.get("image-name")] if layer.get("image-name") else [s.get("value") for s in specs]
+        if not names or not all(names):
+            raise AppIconError(f"{manifest}: layer {layer.get('name')!r} has no image (image-name or image-name-specializations)")
+        for name in names:
+            if not (icon / "Assets" / name).is_file():
+                raise AppIconError(f"{manifest}: layer {layer.get('name')!r} names {name!r}, which is not in {icon / 'Assets'}")
+        if specs and not any(s.get("appearance", "default") == "default" for s in specs):
+            raise AppIconError(f"{manifest}: layer {layer.get('name')!r} has an image for no default appearance")
     appearances = {s.get("appearance", "default") for s in data.get("fill-specializations", [])}
     for want in ("default", "dark"):
         if want not in appearances:

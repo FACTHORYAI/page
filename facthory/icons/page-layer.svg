@@ -2,7 +2,7 @@
 <!-- Facthory Page icon layer for macOS: page.svg (with icons, Chrome style, MIT; LICENSE-withicons.txt),
      recoloured by Bandpey GmbH, scaled and placed by facthory/icons/fit.py on the canvas that is the whole tile of the
      appearance-aware icon: the glyph's box 72% of its width, as on the .icns tile.
-     The glyph itself is unchanged; the tile is the system's, filled by icon.json. -->
+     The glyph for the DARK appearance, as it is (pale, for the dark tile). The tile is the system's, filled by icon.json. -->
 <svg x="-11.17" y="-36.47" width="1049.86" height="1049.86" viewBox="0 0 512 512"><!-- Facthory Page app icon: `notepad-text` from with icons, Chrome style (https://github.com/withevergrow/withicons,
      996cc78), MIT, Copyright (c) 2026 with icons contributors (LICENSE-withicons.txt).
      Recoloured by Bandpey GmbH: each grey of the chrome ramp moved to the same place on the

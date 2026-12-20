@@ -65,6 +65,30 @@ class Source(unittest.TestCase):
             with self.assertRaisesRegex(appicon.AppIconError, "gone.png"):
                 appicon.check_source(icon)
 
+    def test_the_glyph_has_an_image_for_each_appearance(self) -> None:
+        layer = appicon.check_source(ICON)["groups"][0]["layers"][0]
+        # No image-name beside the specializations: ictool and actool ignore the specializations when it is there.
+        self.assertNotIn("image-name", layer)
+        by = {s.get("appearance", "default"): s["value"] for s in layer["image-name-specializations"]}
+        self.assertEqual(set(by), {"default", "dark"})
+        self.assertNotEqual((ICON / "Assets" / by["default"]).read_bytes(), (ICON / "Assets" / by["dark"]).read_bytes())
+
+    def test_a_missing_dark_glyph_image_fails(self) -> None:
+        def edit(icon: Path, d: dict) -> None:
+            d["groups"][0]["layers"][0]["image-name-specializations"][1]["value"] = "gone-dark.png"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(appicon.AppIconError, "gone-dark.png"):
+                appicon.check_source(self.copy(tmp, edit))
+
+    def test_a_glyph_with_only_a_dark_image_fails(self) -> None:
+        def edit(icon: Path, d: dict) -> None:
+            d["groups"][0]["layers"][0]["image-name-specializations"] = d["groups"][0]["layers"][0]["image-name-specializations"][1:]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(appicon.AppIconError, "default appearance"):
+                appicon.check_source(self.copy(tmp, edit))
+
     def test_a_missing_dark_fill_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             icon = self.copy(tmp, lambda i, d: d.update({"fill-specializations": d["fill-specializations"][:1]}))

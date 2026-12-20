@@ -5,10 +5,16 @@ The repository keeps upstream's tree as upstream wrote it, so every upstream rel
 without conflicts; our builds run this first, on a fresh checkout. What changes is data, in
 facthory/brand.toml, applied in this order:
 
+  [[vendor]]                 upstream's git dependencies whose source this repository carries
+                             (facthory/vendor_libs.py, an archive each): unpacked into <dir>/src,
+                             Cargo.toml is pointed at it by `[patch]` path entries, and the files
+                             are branded below like the rest of the tree.
   [[rule]] (phase "before")  exact edits in named files. Each says how many matches it expects,
                              so when upstream moves a string the build fails here instead of
                              shipping a mark.
-  [[token]]                  ordered replacements over every text file. Tokens with
+  [[token]]                  ordered replacements over every text file. A token with `code` (the
+                             form without a space) takes it in Rust files where the word is not
+                             inside a string literal, since an item cannot be named "Facthory Page". Tokens with
                              credits = true also apply to the credit files ([files].credits:
                              licences, NOTICE, ATTRIBUTION.md), which otherwise keep upstream's
                              copyright and credits as written. Phrases in [files].keep are left
@@ -47,6 +53,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import uuid
 from pathlib import Path
@@ -70,6 +77,91 @@ def matches(path: str, patterns: list[str] | str) -> bool:
     if isinstance(patterns, str):
         patterns = [patterns]
     return any(fnmatch.fnmatchcase(path, p) or path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") for p in patterns)
+
+
+def unpack(archive: Path, dest: Path) -> list[str]:
+    """Unpack a carried source (vendor_libs.py's archive) into `dest`; the files, as paths of the tree."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    out = []
+    with tarfile.open(archive, "r:xz") as tar:
+        for m in tar:
+            target = (dest / m.name).resolve()
+            if not target.is_relative_to(dest.resolve()) or m.name.startswith("/"):
+                raise BrandError(f"vendor: {archive.name} holds a path outside itself: {m.name}")
+            if m.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif m.isreg():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(m) as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                target.chmod(0o755 if m.mode & 0o111 else 0o644)
+                out.append((dest / m.name).relative_to(ROOT).as_posix())
+            elif m.issym():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(m.linkname)
+    return out
+
+
+def apply_vendor(brand: dict) -> list[str]:
+    """Build against the carried copies of upstream's git dependencies: each is unpacked into
+    `<dir>/src`, the `[patch.crates-io]` entries that name the repository's git url point into it, and
+    one `[patch."<url>"]` section maps the crates the lockfile takes from it, so each git dependency
+    on it resolves to a path. The unpacked files, to be branded with the rest."""
+    unpacked: list[str] = []
+    for v in brand.get("vendor", []):
+        url, d = v["url"], v["dir"]
+        if not (ROOT / d / "source.tar.xz").is_file():
+            raise BrandError(f"vendor: {d}/source.tar.xz is not there; run facthory/vendor_libs.py")
+        unpacked += unpack(ROOT / d / "source.tar.xz", ROOT / d / "src")
+        found: dict[str, str] = {}
+        for dirpath, subs, files in os.walk(ROOT / d / "src"):
+            subs[:] = [x for x in sorted(subs) if x not in (".git", "target")]
+            if "Cargo.toml" in files and Path(dirpath) != ROOT / d / "src":
+                try:
+                    name = tomllib.loads((Path(dirpath) / "Cargo.toml").read_text(encoding="utf-8")).get("package", {}).get("name")
+                except tomllib.TOMLDecodeError:
+                    name = None
+                if name:
+                    found.setdefault(name, Path(dirpath).relative_to(ROOT).as_posix())
+                    subs[:] = []
+        path = ROOT / "Cargo.toml"
+        text = path.read_text(encoding="utf-8")
+        entry = re.compile(r'^(?P<n>[A-Za-z0-9_-]+)\s*=\s*\{\s*git\s*=\s*"' + re.escape(url) + r'(?:\.git)?",\s*rev\s*=\s*"[0-9a-f]+"\s*\}[ \t]*$', re.M)
+        patched: set[str] = set()
+
+        def to_path(m: re.Match) -> str:
+            if m["n"] not in found:
+                raise BrandError(f"vendor: [patch.crates-io] takes {m['n']} from {url}, which {d} does not carry")
+            patched.add(m["n"])
+            return f'{m["n"]} = {{ path = "{found[m["n"]]}" }}'
+
+        text = entry.sub(to_path, text)
+        # The copy is a workspace of its own: ours must not take its crates as members, whose
+        # manifests would then inherit our workspace's dependencies instead of theirs.
+        top = d.split("/")[0]
+        head = re.search(r"^\[workspace\]\n", text, re.M)
+        if not head:
+            raise BrandError("vendor: Cargo.toml has no [workspace] table")
+        if f'exclude = ["{top}"]\n' not in text:
+            body_end = re.search(r"^\[", text[head.end() :], re.M)
+            body = text[head.end() : head.end() + body_end.start()] if body_end else text[head.end() :]
+            if re.search(r"^exclude\s*=", body, re.M):
+                raise BrandError("vendor: [workspace] already has an exclude list; add the carried directories to it by hand")
+            text = text[: head.end()] + f'exclude = ["{top}"]\n' + text[head.end() :]
+        # Only the crates the lockfile takes from the repository: a patch nothing uses is a warning and a
+        # `[[patch.unused]]` in Cargo.lock.
+        used: set[str] = set()
+        lock = ROOT / "Cargo.lock"
+        if lock.is_file():
+            for pkg in tomllib.loads(lock.read_text(encoding="utf-8")).get("package", []):
+                if pkg.get("source", "").startswith(f"git+{url}"):
+                    used.add(pkg["name"])
+        lines = "".join(f'{n} = {{ path = "{p}" }}\n' for n, p in sorted(found.items()) if n not in patched and n in used)
+        text = text.rstrip("\n") + f'\n\n# Carried at the revision Cargo.lock pins ({d}).\n[patch."{url}"]\n{lines}'
+        path.write_text(text, encoding="utf-8")
+    return unpacked
 
 
 def tracked() -> list[str]:
@@ -129,7 +221,7 @@ def apply_rules(brand: dict, files: list[str], phase: str) -> None:
                 write_text(path, text.replace("\n", "\r\n") if crlf else text)
                 found += n
         want = rule.get("count")
-        if want is None and found == 0:
+        if want is None and found == 0 and not rule.get("optional", False):
             raise BrandError(f"{label}: {rule.get('find', rule.get('key'))!r} not found in {rule['files']!r}; upstream moved it")
         if want is not None and found != want:
             raise BrandError(f"{label}: expected {want} match(es) of {rule.get('find', rule.get('key'))!r} in {rule['files']!r}, found {found}; upstream changed it")
@@ -167,6 +259,31 @@ def drop_marked_placeholders(brand: dict, files: list[str]) -> None:
             write_text(path, "\n".join(keep))
 
 
+def replace_in_rust(text: str, old: str, shown: str, code: str) -> str:
+    """A token whose display form has a space ("Facthory Page") cannot name a Rust item: where the
+    word stands outside a string literal of its line (an enum variant, a type), it takes `code`. In a
+    line comment it is prose, like a string (a generated file's comments are copied from a JSON that
+    the token writes with the space), unless an identifier goes on from it."""
+    out, last = [], 0
+    for m in re.finditer(re.escape(old), text):
+        line = text[text.rfind("\n", 0, m.start()) + 1 : m.start()]
+        in_string = len(re.findall(r'(?<!\\)"', line.replace("'\"'", ""))) % 2 == 1
+        in_comment = False
+        if not in_string:
+            at = line.find("//")
+            while at >= 0:
+                if len(re.findall(r'(?<!\\)"', line[:at].replace("'\"'", ""))) % 2 == 0:
+                    in_comment = True
+                    break
+                at = line.find("//", at + 2)
+            nxt = text[m.end() : m.end() + 1]
+            if in_comment and (nxt.isalnum() or nxt == "_"):
+                in_comment = False
+        out += [text[last : m.start()], shown if (in_string or in_comment) else code]
+        last = m.end()
+    return "".join(out) + text[last:]
+
+
 def apply_tokens(brand: dict, files: list[str]) -> None:
     tokens = brand.get("token", [])
     credits = brand.get("files", {}).get("credits", [])
@@ -187,7 +304,10 @@ def apply_tokens(brand: dict, files: list[str]) -> None:
         for t in tokens:
             if is_credit and not t.get("credits", False):
                 continue
-            new = new.replace(t["from"], t["to"])
+            if "code" in t and p.endswith(".rs"):
+                new = replace_in_rust(new, t["from"], t["to"], t["code"])
+            else:
+                new = new.replace(t["from"], t["to"])
         for i, k in enumerate(keep):
             new = new.replace(f"\0keep{i}\0", k)
         if new != text:
@@ -283,7 +403,17 @@ def apply() -> None:
     if STAMP.exists():
         raise BrandError(f"this tree is already branded ({STAMP.name} exists); start from a fresh checkout")
     brand = load()
+    if brand.get("vendor"):
+        # The carried sources must be the revision Cargo.lock pins, and what their archive says.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import vendor_libs
+
+        if vendor_libs.ROOT != ROOT:
+            vendor_libs.ROOT = ROOT
+        if vendor_libs.run(check=True) != 0:
+            raise BrandError("the carried sources are not what Cargo.lock pins: run facthory/vendor_libs.py")
     files = [p for p in tracked() if not p.startswith("facthory/")] + i18n_files(brand)
+    files += apply_vendor(brand)
     apply_rules(brand, files, "before")
     apply_tokens(brand, files)
     drop_marked_placeholders(brand, files)
@@ -299,7 +429,12 @@ def apply() -> None:
     STAMP.write_text(f"{brand['brand']['name']}\n", encoding="utf-8")
     if (ROOT / ".git").exists():
         # The craft-i18n checkout is a repository of its own, not part of this tree's index.
-        outside = [f":(exclude){brand['i18n']['dir']}"] if brand.get("i18n") else []
+        # Upstream's .gitignore names it since 0.21, and git refuses a pathspec that names an ignored path.
+        outside = []
+        if brand.get("i18n"):
+            d = brand["i18n"]["dir"]
+            if subprocess.run(["git", "check-ignore", "-q", d], cwd=ROOT).returncode != 0:
+                outside.append(f":(exclude){d}")
         subprocess.run(["git", "add", "-A", "--", ".", *outside], cwd=ROOT, check=True)
     print(f"branded as {brand['brand']['name']}")
 
@@ -310,16 +445,64 @@ def strip_allowed(text: str, allow: list[str]) -> str:
     return text
 
 
-def scan(name: str, text: str, forbid: list[str], allow: list[str]) -> list[str]:
+_CARRIED: frozenset[str] | None = None
+
+
+def carried_crates() -> frozenset[str]:
+    """The names (with `_` for `-`) of the crates of the carried sources, read from their archives
+    (vendor_libs.py): the crates a mark may be followed by without being one."""
+    global _CARRIED
+    if _CARRIED is None:
+        names: set[str] = set()
+        try:
+            brand = load()
+        except Exception:  # noqa: BLE001 - no brand.toml: nothing is carried
+            brand = {}
+        for v in brand.get("vendor", []):
+            archive = ROOT / v["dir"] / "source.tar.xz"
+            if not archive.is_file():
+                continue
+            with tarfile.open(archive, "r:xz") as tar:
+                for m in tar:
+                    if m.isreg() and m.name.endswith("/Cargo.toml"):
+                        try:
+                            n = tomllib.loads(tar.extractfile(m).read().decode("utf-8")).get("package", {}).get("name")
+                        except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+                            continue
+                        if n:
+                            names.add(n.replace("-", "_").lower())
+        _CARRIED = frozenset(names)
+    return _CARRIED
+
+
+def joins_another_string(lower: str, i: int, mark: str, carried: frozenset[str]) -> bool:
+    """A mark ending in `craft` that is followed by `_<name>` where `craft_<name>` is a carried crate is
+    the end of one string and the start of the next (a module path `craft_docx::read` after "…/office/word"):
+    binaries lay their strings side by side. Anything else after the mark is not."""
+    if not mark.endswith("craft"):
+        return False
+    after = lower[i + len(mark) : i + len(mark) + 80]
+    if not after.startswith("_"):
+        return False
+    tail = "craft" + after
+    for c in carried:
+        if c.startswith("craft_") and tail.startswith(c) and (len(tail) == len(c) or not (tail[len(c)].isalnum() or tail[len(c)] == "_")):
+            return True
+    return False
+
+
+def scan(name: str, text: str, forbid: list[str], allow: list[str], carried: frozenset[str] | None = None) -> list[str]:
     text = strip_allowed(text, allow)
     lower = text.lower()
     hits = []
     for f in forbid:
         start = 0
         while (i := lower.find(f.lower(), start)) >= 0:
+            start = i + len(f)
+            if joins_another_string(lower, i, f.lower(), carried if carried is not None else carried_crates()):
+                continue
             context = text[max(0, i - 40) : i + len(f) + 40].replace("\n", " ")
             hits.append(f"{name}: {f!r} in …{context}…")
-            start = i + len(f)
     return hits
 
 
