@@ -412,3 +412,88 @@ fn recovered_documents_are_offered_after_a_start_without_a_window() {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+/// A title still being typed in the focused Alt Text field: the red button writes it into the
+/// document and asks about it, as a quit does (upstream's
+/// `quit_commits_the_focused_fields_draft_before_asking`).
+#[test]
+fn the_red_button_commits_the_focused_fields_draft_before_asking() {
+    use craft::ui::testing::access;
+
+    fn caption(a: &WordApp) -> Option<String> {
+        let focus = &a.session.sel.focus;
+        let (path, _, _) = focus.path.cell()?;
+        a.session.doc.table(focus.story, &path)?.props.caption.clone()
+    }
+    // With another window open, the button is one of two windows'.
+    for (quit, others) in [(false, 0), (true, 0), (false, 1)] {
+        let mut rig = Rig::windowless();
+        rig.ctx().enable_accesskit();
+        let mut a = staying(&mut rig);
+        if others == 1 {
+            a.run("text.insert", json!({"text": "Another"})).unwrap();
+            a.session.dirty = false;
+            a.run("file.new", json!({})).unwrap();
+            rig.frames(&mut a, 3);
+        }
+        a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+        a.session.dirty = false;
+        a.session.view.alt_text_pane = true;
+        let window = a.active_viewport();
+        rig.focus(window);
+        rig.frames(&mut a, 3);
+
+        // One frame for the field's place in the window's tree.
+        rig.kit.root_info(rig.info(false));
+        rig.kit.child_info(rig.info(true));
+        craft::ui::shell::embed::before_input(&rig.kit.ctx, |out| a.frame_input(out));
+        let out = rig.kit.frame(Vec::new(), Vec::new(), |ui| {
+            a.logic(ui.ctx());
+            a.ui(ui);
+        });
+        let field = out
+            .trees
+            .iter()
+            .find_map(|(_, tree)| {
+                let is_it =
+                    |key: &access::NodeKey| access::is_interactive(tree, *key) && access::name(tree, *key).is_some_and(|n| n.starts_with("Title:"));
+                tree.keys().into_iter().find(is_it)
+            })
+            .expect("the Alt Text pane has a title field");
+        let focus = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: egui::accesskit::NodeId(field.raw()),
+            data: None,
+        });
+        for event in [focus, egui::Event::Text("Prices".into())] {
+            rig.kit.send(window, vec![event]);
+            rig.frames(&mut a, 3);
+        }
+        assert!(!a.session.dirty && caption(&a).is_none(), "the title is still a draft in the focused field");
+
+        if quit {
+            a.quit();
+        } else {
+            press_the_red_button(&mut rig, &mut a);
+        }
+        for _ in 0..8 {
+            rig.frame(&mut a);
+            // As the host's `logic_pass`: a quit closes the root.
+            if a.quit_requested && !rig.closing.contains(&ViewportId::ROOT) {
+                rig.close(ViewportId::ROOT);
+            }
+        }
+        assert_eq!(
+            prompt(&a).as_deref(),
+            Some("saveChanges"),
+            "quit: {quit}, others: {others}: it asks about the title; the title: {:?}",
+            caption(&a)
+        );
+        assert_eq!((caption(&a).as_deref(), windows(&rig, &a)), (Some("Prices"), 1 + others), "quit: {quit}");
+        assert!(!a.quit_requested && !a.without_window());
+        a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+        rig.frames(&mut a, 3);
+        assert_eq!((caption(&a).as_deref(), windows(&rig, &a), a.session.dirty), (Some("Prices"), 1 + others, true), "Cancel keeps it");
+    }
+}

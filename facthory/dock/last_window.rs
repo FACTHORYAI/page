@@ -17,7 +17,9 @@
 //! for ever.
 
 use craft::platform::clock::monotonic_ms;
+use craft::ui::runtime::windows::{WindowAction, WindowHost, windowless_root};
 use craft::ui::shell::embed::CloseDecision;
+use egui::ViewportId;
 use serde_json::json;
 
 use crate::WordApp;
@@ -30,7 +32,10 @@ pub(crate) const PRINT_LIMIT_MS: f64 = 15_000.0;
 pub(crate) struct LastWindow {
     /// The app goes on without a window when the last one closes.
     keeps_app: bool,
-    /// The last window's close button was pressed, and its document is closing or asked about.
+    /// The close button of this window was pressed, and the root is asked to close: that writes text
+    /// still being typed in a field into the document first.
+    asked: Option<u64>,
+    /// Then its document is closing or asked about.
     closing: bool,
     /// No window is open.
     none: bool,
@@ -88,11 +93,42 @@ impl WordApp {
     }
 
     /// The last window's close button was pressed: whether the root may be asked to close, as
-    /// [`WordApp::close_requested`] answers. Where the app stays, the document closes alone, and
-    /// [`WordApp::draws_no_window`] sees whether that was the last.
+    /// [`WordApp::close_requested`] answers. Where the app stays it always is, which writes the text
+    /// still being typed, and [`WordApp::last_window_decision`] closes the window's document alone.
     pub(crate) fn last_window_may_close(&mut self) -> bool {
         if !self.windows.last.keeps_app {
             return self.close_requested();
+        }
+        self.windows.last.asked = Some(self.windows.shown());
+        true
+    }
+
+    /// The close button of `window`, one of several, was pressed. Upstream closes its document at
+    /// once, without the text still being typed in a field; where the app stays, it takes the same
+    /// way as the last window.
+    pub(crate) fn close_one_window(&mut self, window: u64) {
+        let ctx = self.ctx.clone().filter(windowless_root);
+        match ctx {
+            Some(ctx) if self.windows.last.keeps_app && self.windows.last.asked.is_none() => {
+                if self.raise_closing().is_none() {
+                    self.windows.last.asked = Some(window);
+                    WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Close);
+                }
+            }
+            _ => self.close_window(window),
+        }
+    }
+
+    /// The document of `window` closes, as with File › Close in it; [`WordApp::draws_no_window`]
+    /// sees whether it was the last.
+    fn close_asked_window(&mut self, window: u64) {
+        if self.window_count() > 1 {
+            self.close_window(window);
+            return;
+        }
+        if self.windows.shown() != window {
+            // It has closed meanwhile.
+            return;
         }
         self.windows.last.closing = true;
         if self.has_document()
@@ -100,7 +136,6 @@ impl WordApp {
         {
             log::warn!("closing the last window: {e}");
         }
-        false
     }
 
     /// The close of the last window was cancelled.
@@ -112,15 +147,21 @@ impl WordApp {
     /// A quit while the last window's close asks about its document: that question goes, and the
     /// quit asks about every document.
     pub(crate) fn quit_takes_over(&mut self) {
+        self.windows.last.asked = None;
         if std::mem::take(&mut self.windows.last.closing) {
             self.cancel_closing();
         }
     }
 
     /// The answer to a close of the root that does not end the app, `None` for one that does. A
-    /// root without a window is asked to close by a quit (`quit_requested`), and by the framework
-    /// once no document window is left, which is no reason to end where the app stays.
+    /// root without a window is asked to close by a window's close button, by a quit
+    /// (`quit_requested`), and by the framework once no document window is left, which is no
+    /// reason to end where the app stays.
     pub(crate) fn last_window_decision(&mut self) -> Option<CloseDecision> {
+        if let Some(window) = self.windows.last.asked.take() {
+            self.close_asked_window(window);
+            return Some(CloseDecision::Hold);
+        }
         (self.windows.last.keeps_app && !self.quit_requested).then_some(CloseDecision::Hold)
     }
 

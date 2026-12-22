@@ -868,6 +868,14 @@ count = 1
 
 [[rule]]
 phase = "after"
+why = "... and so does the close of one of several, which upstream closes without the text still being typed in a field"
+files = "crates/ui-egui/src/windows.rs"
+find = "            if self.windows.list.len() > 1 {\n                self.close_window(id.get());\n"
+replace = "            if self.windows.list.len() > 1 {\n                self.close_one_window(id.get());\n"
+count = 1
+
+[[rule]]
+phase = "after"
 why = "Cancel in the Save Changes prompt keeps the last window"
 files = "crates/ui-egui/src/app/files.rs"
 find = "    fn cancel_closing(&mut self) {\n"

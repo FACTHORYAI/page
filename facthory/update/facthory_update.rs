@@ -18,9 +18,9 @@
 //! - Linux: the new AppImage replaces this one (`$APPIMAGE`), when its folder is writable.
 //!
 //! Whether this copy can take the update's place is looked at before the download, and a version is
-//! downloaded by itself once a day at most, across restarts (`tried` in `update.json`): a copy where
-//! the install does not take says so instead of downloading it at every start. Check for Updates
-//! tries at once.
+//! that arrived whole and did not install is downloaded again a day later at the earliest, across
+//! restarts (`tried` in `update.json`): such a copy says so instead of downloading it at every
+//! start. A download that broke off starts again at the next check. Check for Updates tries at once.
 //!
 //! Which copies a release reaches is the feed's to say: its `rollout` is a share of copies, or
 //! shares by hours since `published`, against this copy's own lasting bucket, 0 to 99. A release
@@ -686,25 +686,21 @@ fn check(name: &str, feed_url: &str, settings: &Path, downloads: &Path, asked: b
         }
         Step::Download => {
             let tried = saved.tried.filter(|_| !asked);
-            return match held_back(tried.as_ref(), &feed.version, began) {
-                None => take(name, feed, settings, downloads, began),
-                Some(downloaded) => {
-                    log::info!("updates: {name} {} was tried within the day", feed.version);
-                    // One that was downloaded did not install here: the person gets it by hand.
-                    let phase = if downloaded { feed.available() } else { Phase::Idle };
-                    change(|s| s.phase = phase);
-                    Ok(())
-                }
-            };
+            if !held_back(tried.as_ref(), &feed.version, began) {
+                return take(name, feed, settings, downloads, began);
+            }
+            log::info!("updates: {name} {} was downloaded within the day and did not install", feed.version);
+            // The person gets it by hand.
+            change(|s| s.phase = feed.available());
         }
     }
     Ok(())
 }
 
-/// Whether `version` was already tried within the day before `now`, and then whether it had been
-/// downloaded.
-fn held_back(tried: Option<&Tried>, version: &str, now: u64) -> Option<bool> {
-    tried.filter(|t| t.version == version && now >= t.at && now - t.at < INTERVAL).map(|t| t.downloaded)
+/// Whether `version` was downloaded whole within the day before `now`, and this copy still runs an
+/// earlier one: it did not install. A download that broke off holds nothing back.
+fn held_back(tried: Option<&Tried>, version: &str, now: u64) -> bool {
+    tried.is_some_and(|t| t.version == version && now >= t.at && now - t.at < INTERVAL)
 }
 
 /// Downloads the version `feed` names and readies it, or says that it exists where this copy can't
@@ -727,13 +723,8 @@ fn take(name: &str, feed: Feed, settings: &Path, downloads: &Path, began: u64) -
         });
         return Ok(());
     };
-    let tried = |downloaded| Saved::update(settings, |s| s.tried = Some(Tried { version: version.clone(), at: began, downloaded }));
-    tried(false);
     change(|s| s.phase = Phase::Downloading { version: version.clone() });
-    std::fs::create_dir_all(downloads).map_err(|e| Failure { why: Why::Disk, detail: format!("{}: {e}", downloads.display()) })?;
-    let file = downloads.join(&asset.name);
-    download(&asset, &file, "=https")?;
-    tried(true);
+    let file = fetch_whole(&asset, settings, downloads, &version, began, "=https")?;
     // The file about to be staged takes the place of an earlier version's.
     change(|s| s.ready = None);
     let prepared = method.prepare(&file, downloads);
@@ -751,6 +742,16 @@ fn take(name: &str, feed: Feed, settings: &Path, downloads: &Path, began: u64) -
         }
     });
     Ok(())
+}
+
+/// Downloads `version`'s file, and notes that it arrived whole: an install that does not take must not
+/// download it again at every start.
+fn fetch_whole(asset: &Asset, settings: &Path, downloads: &Path, version: &str, began: u64, proto: &str) -> Result<PathBuf, Failure> {
+    std::fs::create_dir_all(downloads).map_err(|e| Failure { why: Why::Disk, detail: format!("{}: {e}", downloads.display()) })?;
+    let file = downloads.join(&asset.name);
+    download(asset, &file, proto)?;
+    Saved::update(settings, |s| s.tried = Some(Tried { version: version.into(), at: began }));
+    Ok(file)
 }
 
 /// A copy the system's package manager installed (.deb, .rpm, from our repositories): it updates
@@ -946,14 +947,13 @@ struct Saved {
     tried: Option<Tried>,
 }
 
-/// The last download that was begun.
+/// The last version that was downloaded whole. A copy that still runs an earlier one could not
+/// install it.
 #[derive(Clone, Debug, PartialEq)]
 struct Tried {
     version: String,
     /// When its check began, in seconds since 1970.
     at: u64,
-    /// The file arrived whole: a copy that still runs an earlier version could not install it.
-    downloaded: bool,
 }
 
 impl Saved {
@@ -970,7 +970,7 @@ impl Saved {
             unattended: v.get("unattended").and_then(|s| s.as_str()).map(str::to_owned),
             tried: v.get("tried").and_then(|t| {
                 let version = t.get("version")?.as_str()?.to_owned();
-                Some(Tried { version, at: t.get("at")?.as_u64()?, downloaded: t.get("downloaded")?.as_bool()? })
+                Some(Tried { version, at: t.get("at")?.as_u64()? })
             }),
         }
     }
@@ -1001,7 +1001,7 @@ impl Saved {
     fn update(settings: &Path, change: impl FnOnce(&mut Saved)) {
         let mut saved = Saved::load(settings);
         change(&mut saved);
-        let tried = saved.tried.map(|t| serde_json::json!({"version": t.version, "at": t.at, "downloaded": t.downloaded}));
+        let tried = saved.tried.map(|t| serde_json::json!({"version": t.version, "at": t.at}));
         let json = serde_json::json!({
             "enabled": saved.enabled, "skip": saved.skip, "bucket": saved.bucket, "unattended": saved.unattended, "tried": tried,
         });
@@ -1650,7 +1650,7 @@ mod tests {
             Saved { enabled: true, skip: Some("0.11.0".into()), bucket: None, unattended: Some("0.10.0".into()), tried: None }
         );
         // The last attempt outlives a restart; one written half counts as none.
-        let tried = Tried { version: "0.11.0".into(), at: 1_800_000_000, downloaded: true };
+        let tried = Tried { version: "0.11.0".into(), at: 1_800_000_000 };
         Saved::update(&dir, |s| s.tried = Some(tried.clone()));
         Saved::update(&dir, |s| s.skip = None);
         assert_eq!(Saved::load(&dir).tried, Some(tried));
@@ -1667,18 +1667,36 @@ mod tests {
     }
 
     #[test]
-    fn a_version_is_downloaded_by_itself_once_a_day_across_restarts() {
+    fn a_version_that_did_not_install_is_downloaded_again_a_day_later() {
         const AT: u64 = 1_800_000_000;
-        let tried = |downloaded| Tried { version: "0.11.0".into(), at: AT, downloaded };
-        assert_eq!(held_back(None, "0.11.0", AT), None);
-        for downloaded in [false, true] {
-            let tried = tried(downloaded);
-            assert_eq!(held_back(Some(&tried), "0.11.0", AT + 5), Some(downloaded), "the next start");
-            assert_eq!(held_back(Some(&tried), "0.11.0", AT + INTERVAL - 1), Some(downloaded));
-            assert_eq!(held_back(Some(&tried), "0.11.0", AT + INTERVAL), None, "a day later");
-            assert_eq!(held_back(Some(&tried), "0.12.0", AT + 5), None, "another version");
-            assert_eq!(held_back(Some(&tried), "0.11.0", AT - 5), None, "a clock set back");
-        }
+        let tried = Tried { version: "0.11.0".into(), at: AT };
+        assert!(held_back(Some(&tried), "0.11.0", AT + 5), "the next start");
+        assert!(held_back(Some(&tried), "0.11.0", AT + INTERVAL - 1));
+        assert!(!held_back(Some(&tried), "0.11.0", AT + INTERVAL), "a day later");
+        assert!(!held_back(Some(&tried), "0.12.0", AT + 5), "another version");
+        assert!(!held_back(Some(&tried), "0.11.0", AT - 5), "a clock set back");
+    }
+
+    /// Someone on a slow line who opens the app for a moment each day: every start tries again.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_that_breaks_off_holds_nothing_back() {
+        let dir = temp("broken-off");
+        let (settings, downloads) = (dir.join("settings"), dir.join("downloads"));
+        std::fs::create_dir_all(&downloads).unwrap();
+        let source = dir.join("source.bin");
+        std::fs::write(&source, b"the new version").unwrap();
+        let (size, sha256) = sha256_file(&source).unwrap();
+        let asset = |url: String| Asset { name: "new.bin".into(), url, sha256: sha256.clone(), size };
+        let try_it = |asset| fetch_whole(&asset, &settings, &downloads, "0.11.0", now(), "=file");
+
+        assert!(try_it(asset(format!("file://{}/gone", dir.display()))).is_err());
+        assert_eq!(Saved::load(&settings).tried, None);
+        assert!(!held_back(Saved::load(&settings).tried.as_ref(), "0.11.0", now()), "the next start downloads it");
+
+        try_it(asset(format!("file://{}", source.display()))).unwrap();
+        assert!(held_back(Saved::load(&settings).tried.as_ref(), "0.11.0", now()), "one that arrived and did not install waits a day");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Before anything is downloaded.
