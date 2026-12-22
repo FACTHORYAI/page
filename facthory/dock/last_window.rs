@@ -27,14 +27,20 @@ use crate::WordApp;
 /// How long a quit waits for a print job before it asks whether to go on without it.
 pub(crate) const PRINT_LIMIT_MS: f64 = 15_000.0;
 
+/// The frames a close of the root may take until it is decided: the text of a field in a minimized
+/// window needs a few. One that was refused is asked again after them.
+const DECIDES_WITHIN: u8 = 30;
+
 /// The state [`crate::windows::Windows`] keeps of its last window.
 #[derive(Default)]
 pub(crate) struct LastWindow {
     /// The app goes on without a window when the last one closes.
     keeps_app: bool,
-    /// The close button of this window was pressed, and the root is asked to close: that writes text
-    /// still being typed in a field into the document first.
-    asked: Option<u64>,
+    /// The windows whose close button was pressed, in that order. The root is asked to close for
+    /// each: that writes text still being typed in a field into the document first.
+    asked: Vec<u64>,
+    /// The frames since the root was asked, until it decides.
+    asking: Option<u8>,
     /// Then its document is closing or asked about.
     closing: bool,
     /// No window is open.
@@ -99,24 +105,56 @@ impl WordApp {
         if !self.windows.last.keeps_app {
             return self.close_requested();
         }
-        self.windows.last.asked = Some(self.windows.shown());
+        self.ask_for(self.windows.shown());
         true
+    }
+
+    fn ask_for(&mut self, window: u64) {
+        if !self.windows.last.asked.contains(&window) {
+            self.windows.last.asked.push(window);
+        }
+        self.windows.last.asking = Some(0);
     }
 
     /// The close button of `window`, one of several, was pressed. Upstream closes its document at
     /// once, without the text still being typed in a field; where the app stays, it takes the same
     /// way as the last window.
     pub(crate) fn close_one_window(&mut self, window: u64) {
-        let ctx = self.ctx.clone().filter(windowless_root);
-        match ctx {
-            Some(ctx) if self.windows.last.keeps_app && self.windows.last.asked.is_none() => {
-                if self.raise_closing().is_none() {
-                    self.windows.last.asked = Some(window);
-                    WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Close);
-                }
-            }
-            _ => self.close_window(window),
+        let Some(ctx) = self.ctx.clone().filter(windowless_root).filter(|_| self.windows.last.keeps_app) else {
+            self.close_window(window);
+            return;
+        };
+        if self.closing.as_ref().is_some_and(|c| c.window == window) {
+            // It already asks.
+            self.raise_closing();
+            return;
         }
+        // While another window asks, this one waits for its turn (`ask_the_root_again`).
+        self.ask_for(window);
+        self.raise_closing();
+        WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Close);
+    }
+
+    /// Each frame: asks the root to close for a window that still waits, once nothing stands in its
+    /// way any more: another window's question, or a dialog, which refuses every close of the root.
+    fn ask_the_root_again(&mut self) {
+        if self.windows.last.asked.is_empty() || self.closing.is_some() {
+            self.windows.last.asking = None;
+            return;
+        }
+        let Some(ctx) = self.ctx.clone() else { return };
+        if let Some(frames) = self.windows.last.asking {
+            // Not decided yet.
+            self.windows.last.asking = (frames < DECIDES_WITHIN).then_some(frames + 1);
+            ctx.request_repaint();
+            return;
+        }
+        let windows: Vec<u64> = self.switch_windows_entries().into_iter().map(|(window, ..)| window).collect();
+        if windows.into_iter().any(|w| self.window_dialog_host_mut(w).is_some_and(|host| host.shows_modal())) {
+            return;
+        }
+        self.windows.last.asking = Some(0);
+        WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Close);
     }
 
     /// The document of `window` closes, as with File › Close in it; [`WordApp::draws_no_window`]
@@ -147,7 +185,8 @@ impl WordApp {
     /// A quit while the last window's close asks about its document: that question goes, and the
     /// quit asks about every document.
     pub(crate) fn quit_takes_over(&mut self) {
-        self.windows.last.asked = None;
+        self.windows.last.asked.clear();
+        self.windows.last.asking = None;
         if std::mem::take(&mut self.windows.last.closing) {
             self.cancel_closing();
         }
@@ -158,7 +197,9 @@ impl WordApp {
     /// (`quit_requested`), and by the framework once no document window is left, which is no
     /// reason to end where the app stays.
     pub(crate) fn last_window_decision(&mut self) -> Option<CloseDecision> {
-        if let Some(window) = self.windows.last.asked.take() {
+        if !self.windows.last.asked.is_empty() {
+            let window = self.windows.last.asked.remove(0);
+            self.windows.last.asking = None;
             self.close_asked_window(window);
             return Some(CloseDecision::Hold);
         }
@@ -179,6 +220,7 @@ impl WordApp {
     /// Whether this frame draws no window: from the one after the last document closed with its
     /// window, until a document is opened (by an agent) or a window is asked for.
     pub(crate) fn draws_no_window(&mut self) -> bool {
+        self.ask_the_root_again();
         let nothing_open = !self.has_document() && self.session.documents().len() <= 1;
         // While the close asks, or saves, its operation goes on (`closing`).
         if self.windows.last.closing && self.closing.is_none() {

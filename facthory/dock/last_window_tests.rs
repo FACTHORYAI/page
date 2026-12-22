@@ -418,8 +418,6 @@ fn recovered_documents_are_offered_after_a_start_without_a_window() {
 /// `quit_commits_the_focused_fields_draft_before_asking`).
 #[test]
 fn the_red_button_commits_the_focused_fields_draft_before_asking() {
-    use craft::ui::testing::access;
-
     fn caption(a: &WordApp) -> Option<String> {
         let focus = &a.session.sel.focus;
         let (path, _, _) = focus.path.cell()?;
@@ -443,33 +441,7 @@ fn the_red_button_commits_the_focused_fields_draft_before_asking() {
         rig.focus(window);
         rig.frames(&mut a, 3);
 
-        // One frame for the field's place in the window's tree.
-        rig.kit.root_info(rig.info(false));
-        rig.kit.child_info(rig.info(true));
-        craft::ui::shell::embed::before_input(&rig.kit.ctx, |out| a.frame_input(out));
-        let out = rig.kit.frame(Vec::new(), Vec::new(), |ui| {
-            a.logic(ui.ctx());
-            a.ui(ui);
-        });
-        let field = out
-            .trees
-            .iter()
-            .find_map(|(_, tree)| {
-                let is_it =
-                    |key: &access::NodeKey| access::is_interactive(tree, *key) && access::name(tree, *key).is_some_and(|n| n.starts_with("Title:"));
-                tree.keys().into_iter().find(is_it)
-            })
-            .expect("the Alt Text pane has a title field");
-        let focus = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
-            action: egui::accesskit::Action::Focus,
-            target_tree: egui::accesskit::TreeId::ROOT,
-            target_node: egui::accesskit::NodeId(field.raw()),
-            data: None,
-        });
-        for event in [focus, egui::Event::Text("Prices".into())] {
-            rig.kit.send(window, vec![event]);
-            rig.frames(&mut a, 3);
-        }
+        type_a_title(&mut rig, &mut a, window, "Prices");
         assert!(!a.session.dirty && caption(&a).is_none(), "the title is still a draft in the focused field");
 
         if quit {
@@ -495,5 +467,126 @@ fn the_red_button_commits_the_focused_fields_draft_before_asking() {
         a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
         rig.frames(&mut a, 3);
         assert_eq!((caption(&a).as_deref(), windows(&rig, &a), a.session.dirty), (Some("Prices"), 1 + others, true), "Cancel keeps it");
+    }
+}
+
+/// Types `title` into the Alt Text pane's Title field of `window`, the active one, and leaves the
+/// focus there.
+fn type_a_title(rig: &mut Rig, a: &mut WordApp, window: ViewportId, title: &str) {
+    use craft::ui::testing::access;
+
+    // One frame for the field's place in the window's tree.
+    rig.kit.root_info(rig.info(false));
+    rig.kit.child_info(rig.info(true));
+    craft::ui::shell::embed::before_input(&rig.kit.ctx, |out| a.frame_input(out));
+    let out = rig.kit.frame(Vec::new(), Vec::new(), |ui| {
+        a.logic(ui.ctx());
+        a.ui(ui);
+    });
+    let field = out
+        .trees
+        .iter()
+        .filter(|(viewport, _)| *viewport == window)
+        .find_map(|(_, tree)| {
+            let is_it =
+                |key: &access::NodeKey| access::is_interactive(tree, *key) && access::name(tree, *key).is_some_and(|n| n.starts_with("Title:"));
+            tree.keys().into_iter().find(is_it)
+        })
+        .expect("the Alt Text pane has a title field");
+    let focus = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Focus,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: egui::accesskit::NodeId(field.raw()),
+        data: None,
+    });
+    for event in [focus, egui::Event::Text(title.into())] {
+        rig.kit.send(window, vec![event]);
+        rig.frames(a, 3);
+    }
+}
+
+/// The active window's document gets a table and is saved; a title for it is typed, not yet written.
+fn a_window_with_a_typed_title(rig: &mut Rig, a: &mut WordApp, title: &str) -> (ViewportId, u64) {
+    a.run("insert.table", json!({"rows": 1, "cols": 1})).unwrap();
+    a.session.dirty = false;
+    a.session.view.alt_text_pane = true;
+    let window = a.active_viewport();
+    rig.focus(window);
+    rig.frames(a, 3);
+    type_a_title(rig, a, window, title);
+    assert!(!a.session.dirty, "the title is still a draft");
+    (window, a.session.document_id())
+}
+
+fn two_windows_with_typed_titles() -> (Rig, WordApp, [(ViewportId, u64); 2]) {
+    let mut rig = Rig::windowless();
+    rig.ctx().enable_accesskit();
+    let mut a = staying(&mut rig);
+    let first = a_window_with_a_typed_title(&mut rig, &mut a, "First title");
+    a.run("file.new", json!({})).unwrap();
+    rig.frames(&mut a, 3);
+    let second = a_window_with_a_typed_title(&mut rig, &mut a, "Second title");
+    assert_ne!(first.0, second.0);
+    (rig, a, [first, second])
+}
+
+/// Two windows closed at once: each asks about the text typed in it, one after the other, also when
+/// the first is kept.
+#[test]
+fn two_windows_closed_at_once_ask_one_after_the_other() {
+    for first_answer in ["dontSave", "cancel"] {
+        let (mut rig, mut a, [first, second]) = two_windows_with_typed_titles();
+        rig.close(first.0);
+        rig.close(second.0);
+        rig.frames(&mut a, 8);
+        assert_eq!((prompt(&a).as_deref(), a.session.document_id()), (Some("saveChanges"), first.1), "{first_answer}: the first asks");
+        a.run("ui.saveChanges", json!({"answer": first_answer})).unwrap();
+        rig.frames(&mut a, 8);
+        assert_eq!(a.session.is_open(first.1), first_answer == "cancel");
+        assert_eq!((prompt(&a).as_deref(), a.session.document_id()), (Some("saveChanges"), second.1), "{first_answer}: then the second");
+        a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+        assert!(!quits(&mut rig, &mut a) && prompt(&a).is_none(), "nothing is left over");
+        assert!(a.session.is_open(second.1) && !a.without_window());
+    }
+}
+
+/// A dialog that opens in one window as another's close button is pressed refuses the close
+/// of the root. The window's close goes on once the dialog is gone, and the next one still writes
+/// the text typed in its window. (A dialog that is already open refuses the button itself.)
+#[test]
+fn a_close_that_a_dialog_in_another_window_refused_goes_on_after_it() {
+    // Without text in a field the framework does not remember the close by itself.
+    for typed in [true, false] {
+        let mut rig = Rig::windowless();
+        rig.ctx().enable_accesskit();
+        let mut a = staying(&mut rig);
+        let first = if typed {
+            a_window_with_a_typed_title(&mut rig, &mut a, "First title")
+        } else {
+            a.run("text.insert", json!({"text": "First"})).unwrap();
+            rig.frames(&mut a, 2);
+            (a.active_viewport(), a.session.document_id())
+        };
+        a.run("file.new", json!({})).unwrap();
+        rig.frames(&mut a, 3);
+        let second = a_window_with_a_typed_title(&mut rig, &mut a, "Second title");
+
+        // It opens in the frame that reports the button: the first window is drawn before it.
+        let dialog = crate::dialogs::open(&mut a, "font", &json!({})).expect("the second window has a dialog");
+        rig.close(first.0);
+        rig.frames(&mut a, 40);
+        assert!(a.closing.is_none() && a.session.is_open(first.1), "typed: {typed}: the dialog comes first");
+
+        let ctx = rig.ctx();
+        a.dialog_host.cancel_by_id(&ctx, dialog);
+        rig.frames(&mut a, 45);
+        assert_eq!((prompt(&a).as_deref(), a.session.document_id()), (Some("saveChanges"), first.1), "typed: {typed}: now it asks");
+        a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+        rig.frames(&mut a, 4);
+        assert!(!a.session.is_open(first.1) && a.session.is_open(second.1));
+
+        rig.close(second.0);
+        rig.frames(&mut a, 8);
+        assert_eq!((prompt(&a).as_deref(), a.session.document_id()), (Some("saveChanges"), second.1), "typed: {typed}: the next close asks as well");
     }
 }

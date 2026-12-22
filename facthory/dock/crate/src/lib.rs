@@ -188,6 +188,18 @@ impl Dock {
         self.0.ivars().quit.take()
     }
 
+    /// Brings the app to the front with its windows, hidden and minimized ones too, for a question
+    /// that has to be seen. egui's focus command skips those.
+    pub fn bring_forward(&self) {
+        let app = NSApplication::sharedApplication(self.0.mtm());
+        app.unhide(None);
+        for window in app.windows().iter().filter(|w| w.isMiniaturized()) {
+            window.deminiaturize(None);
+        }
+        #[allow(deprecated)] // `activate` needs macOS 14; this works on every supported version.
+        app.activateIgnoringOtherApps(true);
+    }
+
     /// Whether a window of the app is in full screen, or still leaving it.
     pub fn fills_screen(&self) -> bool {
         let app = NSApplication::sharedApplication(self.0.mtm());
