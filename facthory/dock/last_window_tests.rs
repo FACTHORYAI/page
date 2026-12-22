@@ -193,3 +193,222 @@ fn elsewhere_the_last_window_quits_the_app() {
     assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close);
     assert!(!a.without_window());
 }
+
+/// The red button asks about its document while another one is opened, and edited or not: the
+/// close is that document's alone, and the other window stays with its work.
+#[test]
+fn the_red_button_closes_its_own_document_and_no_other_opened_meanwhile() {
+    for (edited, answer) in [(true, "dontSave"), (false, "dontSave"), (true, "save"), (false, "save")] {
+        let case = format!("the other document edited: {edited}, answer: {answer}");
+        let (mut rig, mut a, file) = asked_about_a_file(edited, answer);
+        let first = a.session.document_id();
+        press_the_red_button(&mut rig, &mut a);
+        assert!(!quits(&mut rig, &mut a));
+        let second = open_another(&mut rig, &mut a, edited);
+        answer_in_the_first(&mut rig, &mut a, first, answer);
+
+        assert!(!quits(&mut rig, &mut a) && !a.quit_requested, "{case}: the app stays");
+        assert!(!a.session.is_open(first), "{case}: the first document closed");
+        assert!(a.session.is_open(second), "{case}: the other one did not");
+        assert_eq!((windows(&rig, &a), a.without_window(), prompt(&a)), (1, false, None), "{case}");
+        assert_eq!((text(&a).as_str(), a.session.dirty), (if edited { "Meanwhile" } else { "" }, edited), "{case}");
+        assert_eq!(std::fs::read_to_string(&file.0).unwrap().contains("and more"), answer == "save", "{case}");
+
+        // Its own close asks about it, or ends without a window.
+        press_the_red_button(&mut rig, &mut a);
+        assert!(!quits(&mut rig, &mut a));
+        assert_eq!((a.without_window(), prompt(&a).as_deref()), (!edited, edited.then_some("saveChanges")), "{case}");
+    }
+}
+
+/// Quit asks about a document that was opened and edited while it asked about another.
+#[test]
+fn quit_asks_about_a_document_edited_while_it_asked_about_another() {
+    for (edited, answer) in [(true, "dontSave"), (false, "dontSave"), (true, "save"), (false, "save")] {
+        let case = format!("the other document edited: {edited}, answer: {answer}");
+        let (mut rig, mut a, _file) = asked_about_a_file(edited, answer);
+        let first = a.session.document_id();
+        assert!(!a.quit(), "{case}: it asks");
+        assert!(!quits(&mut rig, &mut a));
+        let second = open_another(&mut rig, &mut a, edited);
+        answer_in_the_first(&mut rig, &mut a, first, answer);
+
+        if !edited {
+            assert!(quits(&mut rig, &mut a), "{case}: nothing else to ask about");
+            continue;
+        }
+        assert!(!quits(&mut rig, &mut a) && !a.quit_requested, "{case}: it asks about the other one");
+        assert_eq!((prompt(&a).as_deref(), a.session.document_id(), text(&a).as_str()), (Some("saveChanges"), second, "Meanwhile"), "{case}");
+        a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+        assert!(!quits(&mut rig, &mut a) && a.session.is_open(second) && a.session.dirty, "{case}: Cancel keeps the app and the work");
+        assert!(!a.quit());
+        a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+        assert!(quits(&mut rig, &mut a), "{case}");
+    }
+}
+
+/// A file of the test's, removed at the end.
+struct File(std::path::PathBuf);
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// An app that stays, its one document a file with unsaved changes.
+fn asked_about_a_file(edited: bool, answer: &str) -> (Rig, WordApp, File) {
+    let file = File(std::env::temp_dir().join(format!(
+        "facthory-two-documents-{}-{edited}-{answer}-{:?}.txt",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    std::fs::write(&file.0, "First").unwrap();
+    let mut rig = Rig::windowless();
+    let mut a = WordApp::new(facthorypage_engine::Session::new(facthorypage_doc::Document::new()), Services::default());
+    a.keep_running_without_windows();
+    a.run("file.open", json!({"path": file.0})).unwrap();
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("text.insert", json!({"text": " and more"})).unwrap();
+    rig.frames(&mut a, 3);
+    assert_eq!((windows(&rig, &a), a.session.dirty), (1, true));
+    (rig, a, file)
+}
+
+/// Opens another document in a window of its own, as the Finder or an agent does.
+fn open_another(rig: &mut Rig, a: &mut WordApp, edited: bool) -> u64 {
+    a.run("file.new", json!({})).unwrap();
+    if edited {
+        a.run("text.insert", json!({"text": "Meanwhile"})).unwrap();
+    }
+    rig.frames(a, 3);
+    assert_eq!(windows(rig, a), 2);
+    a.session.document_id()
+}
+
+fn answer_in_the_first(rig: &mut Rig, a: &mut WordApp, first: u64, answer: &str) {
+    let window = a.closing.as_ref().map(|c| (c.window, c.document)).unwrap();
+    assert_eq!(window.1, first, "the question is still about the first document");
+    a.run("ui.saveChanges", json!({"answer": answer})).unwrap();
+    rig.frames(a, 2);
+}
+
+/// A printer that never answers: the job runs until the test ends.
+struct Asleep(std::sync::Mutex<Vec<std::sync::mpsc::Sender<()>>>);
+
+impl craft::print::spool::SpoolBackend for Asleep {
+    fn chooses_printer(&self) -> bool {
+        false
+    }
+
+    fn printers(&self) -> Option<Vec<craft::print::Printer>> {
+        None
+    }
+
+    fn prepare(&self, _pdf: Vec<u8>, _job: craft::print::Job) -> craft::print::spool::Pending {
+        let (keep, wait) = std::sync::mpsc::channel::<()>();
+        self.0.lock().unwrap().push(keep);
+        craft::print::spool::Pending {
+            cancel: Box::new(|| false),
+            run: Box::new(move || {
+                let _ = wait.recv();
+                Ok(String::new())
+            }),
+            waits_after_cancel: false,
+        }
+    }
+}
+
+/// A print job that never ends holds a quit for a while; then the person decides, in a window.
+#[test]
+fn a_print_job_that_hangs_does_not_refuse_the_quit_for_ever() {
+    for (windowless, answer_quits) in [(false, true), (false, false), (true, true)] {
+        let case = format!("without a window: {windowless}, the answer quits: {answer_quits}");
+        let spool = craft::print::spool::Spool::with_backend(
+            std::sync::Arc::new(craft::host::ThreadJobs),
+            std::sync::Arc::new(Asleep(std::sync::Mutex::default())),
+        );
+        let mut rig = Rig::windowless();
+        let mut a = WordApp::new(
+            facthorypage_engine::Session::new(facthorypage_doc::Document::new()),
+            Services { print: Some(spool), ..Services::default() },
+        );
+        a.keep_running_without_windows();
+        rig.frames(&mut a, 3);
+        a.run("ui.print", json!({})).unwrap();
+        assert!(a.printing.busy());
+        if windowless {
+            press_the_red_button(&mut rig, &mut a);
+            assert!(!quits(&mut rig, &mut a) && a.without_window(), "{case}: the job does not hold the window");
+        }
+        let asks = |a: &WordApp| a.dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::quit_over_print::KEY));
+
+        assert!(!a.quit(), "{case}: the job holds the quit");
+        assert!(!quits(&mut rig, &mut a) && !asks(&a), "{case}: for now it is only told to wait");
+        assert_eq!(windows(&rig, &a), 1, "{case}: in a window");
+        a.print_job_is_old(crate::last_window::PRINT_LIMIT_MS + 1.0);
+        rig.frame(&mut a);
+        assert!(asks(&a) && !a.quit_requested, "{case}: it asks by itself");
+        assert!(!a.quit() && asks(&a), "{case}: one question, however often it is asked to quit");
+        assert_eq!(a.dialog_host.open_dialogs().len(), 1, "{case}");
+
+        // Its buttons.
+        if answer_quits {
+            a.quit_over_print();
+            assert!(quits(&mut rig, &mut a), "{case}: it quits over the job");
+        } else {
+            a.dialog_host.cancel_by_id(&rig.ctx(), a.dialog_host.open_dialogs()[0].id);
+            assert!(!quits(&mut rig, &mut a) && !asks(&a) && a.printing.busy(), "{case}: it goes on waiting");
+        }
+    }
+}
+
+/// Started without a window after an update, the app offers what an earlier run left unsaved,
+/// also when an agent's document opens the first window.
+#[test]
+fn recovered_documents_are_offered_after_a_start_without_a_window() {
+    for by_an_agent in [true, false] {
+        let root = std::env::temp_dir().join(format!("facthory-late-recovery-{}-{by_an_agent}", std::process::id()));
+        let id = "0123456789abcdef0123456789abcdef";
+        std::fs::create_dir_all(root.join(id)).unwrap();
+        std::fs::write(
+            root.join(id).join("snapshot-00000000000000000001.json"),
+            serde_json::to_vec(&json!({
+                "version": 1, "generation": 1, "info": {"id": id, "name": "Draft", "savedAt": "2026-10-11T10:42:00Z"},
+                "document": facthorypage_doc::Document::from_text("Left unsaved")
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut rig = Rig::windowless();
+        let mut a = WordApp::new(facthorypage_engine::Session::new(facthorypage_doc::Document::new()), Services::default());
+        a.session.enable_recovery(root.clone(), std::sync::Arc::new(|| {})).unwrap();
+        a.keep_running_without_windows();
+        a.start_without_window();
+        for _ in 0..500 {
+            rig.frame(&mut a);
+            if a.session.recovery_ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(a.session.recovery_ready() && a.without_window(), "the copies are read, and no window is open");
+
+        if by_an_agent {
+            a.run("file.new", json!({})).unwrap();
+            a.run("text.insert", json!({"text": "An agent's"})).unwrap();
+        } else {
+            a.show_a_window();
+            rig.frames(&mut a, 4);
+            assert_eq!((a.ui.backstage, a.ui.backstage_page.as_str()), (true, "home"), "the Start screen first");
+            a.run("file.new", json!({})).unwrap();
+        }
+        rig.frames(&mut a, 4);
+        assert_eq!(windows(&rig, &a), 1);
+        assert_eq!((a.ui.backstage, a.ui.backstage_page.as_str()), (true, "recover"), "by an agent: {by_an_agent}");
+        a.ui.backstage = false;
+        rig.frames(&mut a, 3);
+        assert!(!a.ui.backstage, "once");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

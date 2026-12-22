@@ -15,6 +15,13 @@ name = "WordCraft"
 team = "ArtCraft team"
 repository = "https://github.com/storytold/wordcraft"
 
+# A release of our own on top of upstream's: facthory/version.py says how the two numbers relate. Remove the
+# table once upstream's number is higher.
+[release]
+version = "0.21.1"
+upstream = "0.21.0"
+new = "on macOS the red button closes the window and the app stays in the Dock, where a click opens it again; updates reach every copy at its next check, and Help > Check for Updates installs one there and then; quitting asks about every unsaved document, and a print job that hangs no longer keeps the app from quitting."
+
 # Upstream's git dependencies whose source is carried in this repository (facthory/vendor_libs.py: an archive each,
 # unmodified, at the revision Cargo.lock pins). rebrand.py unpacks it, builds against it through `[patch]`
 # path entries and brands it like the rest, so no mark of the library reaches what ships. Its licences,
@@ -837,10 +844,10 @@ count = 1
 
 [[rule]]
 phase = "after"
-why = "Quit ends the app, also while the last window's close asks about its document"
+why = "Quit asks about every document, also while the last window's close asks about its own"
 files = "crates/ui-egui/src/windows.rs"
 find = "    pub fn quit(&mut self) -> bool {\n"
-replace = "    pub fn quit(&mut self) -> bool {\n        self.last_window_stays();\n"
+replace = "    pub fn quit(&mut self) -> bool {\n        self.quit_takes_over();\n"
 count = 1
 
 [[rule]]
@@ -864,7 +871,75 @@ phase = "after"
 why = "Cancel in the Save Changes prompt keeps the last window"
 files = "crates/ui-egui/src/app/files.rs"
 find = "    fn cancel_closing(&mut self) {\n"
-replace = "    fn cancel_closing(&mut self) {\n        self.last_window_stays();\n"
+replace = "    pub(crate) fn cancel_closing(&mut self) {\n        self.last_window_stays();\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "A quit asks again about a document that was opened or edited while it asked about another"
+files = "crates/ui-egui/src/app/files.rs"
+find = "        if closing.guard.scope() == CloseScope::Quit {\n            self.quit_requested = true;\n"
+replace = """
+        if closing.guard.scope() == CloseScope::Quit {
+            let rest = self.unanswered_documents();
+            if !rest.is_empty() {
+                return self.begin_closing(CloseScope::Quit, rest, closing.then, closing.params);
+            }
+            self.quit_requested = true;
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... which leaves out the one it was told to discard, open until the app ends"
+files = "crates/ui-egui/src/app/files.rs"
+find = "self.session.discard_recovery_copy();"
+replace = "self.quit_discards_shown();\n                    self.session.discard_recovery_copy();"
+count = 2
+
+[[rule]]
+phase = "after"
+why = "... and once more as the app closes, after the wait for a print job"
+files = "crates/ui-egui/src/app/files.rs"
+find = "(std::mem::take(&mut self.quit_recheck) && self.has_unsaved_documents())"
+replace = "(std::mem::take(&mut self.quit_recheck) && !self.unanswered_documents().is_empty())"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "The list of unsaved documents is last_window.rs's too"
+files = "crates/ui-egui/src/documents.rs"
+find = "    fn unsaved_documents(&self) -> Vec<u64> {\n"
+replace = "    pub(crate) fn unsaved_documents(&self) -> Vec<u64> {\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "A print job that never ends holds a quit for a while, then the person decides"
+files = "crates/ui-egui/src/app/files.rs"
+find = """
+        if self.printing.busy() {
+            self.status(tl!("Wait for the print job to finish submitting before closing."));
+            return false;
+        }
+"""
+replace = "        if self.print_holds_quit() {\n            return false;\n        }\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... in a question of its own"
+files = "crates/ui-egui/src/dialogs.rs"
+find = "pub(crate) mod prompts;\n"
+replace = "pub(crate) mod prompts;\npub(crate) mod quit_over_print;\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "Each frame: the wait for the print job, and the offer of recovered documents after a start without a window"
+files = "crates/ui-egui/src/app.rs"
+find = "        self.pump_close_prompt();\n        #[cfg(not(target_arch = \"wasm32\"))]\n        self.sync_agents(ctx);\n"
+replace = "        self.pump_close_prompt();\n        self.watch_print_hold();\n        self.offer_recovery_late();\n        #[cfg(not(target_arch = \"wasm32\"))]\n        self.sync_agents(ctx);\n"
 count = 1
 
 [[rule]]
@@ -1058,6 +1133,10 @@ from = "dock/last_window.rs"
 to = "crates/ui-egui/src/last_window.rs"
 
 [[copy]]
+from = "dock/quit_over_print.rs"
+to = "crates/ui-egui/src/dialogs/quit_over_print.rs"
+
+[[copy]]
 from = "dock/last_window_tests.rs"
 to = "crates/ui-egui/src/windows/tests/last_window.rs"
 
@@ -1081,11 +1160,94 @@ count = 1
 
 [[rule]]
 phase = "after"
-why = "A downloaded update installs as the app quits: `finish` runs however the window closes, macOS's terminate included, once the preferences are flushed"
+why = "The app ends however its waits go: a downloaded update is handed over first, once the preferences are flushed, then the recovery copies and the print job have a few seconds each. `finish` runs however the window closes, macOS's terminate included"
 files = "apps/facthorypage/src/main.rs"
-find = "        if !launch_profile::current().is_nightly() {\n            self.app.start_pending_update();\n        }\n"
-replace = "        if !launch_profile::current().is_nightly() {\n            self.app.start_pending_update();\n        }\n        facthory_update::on_exit();\n"
+find = """
+        // Jobs being sent finish first, so the spooler has them before the process exits.
+        self.spool.shutdown();
+        self.app.session.finish_recovery();
+        if let Err(e) = self.settings.lock().flush() {
+            log::warn!("preferences: {e}");
+        }
+"""
+replace = """
+        // Not in the tests, whose process goes on.
+        #[cfg(not(test))]
+        facthory_update::end_within(facthory_update::END_LIMIT);
+        if let Err(e) = self.settings.lock().flush() {
+            log::warn!("preferences: {e}");
+        }
+        facthory_update::on_exit();
+        // Five seconds at most.
+        self.app.session.finish_recovery();
+        // Jobs being sent finish, so the spooler has them before the process exits.
+        let spool = self.spool.clone();
+        if !facthory_update::wait_at_most(std::time::Duration::from_secs(4), move || spool.shutdown()) {
+            log::warn!("the print job did not end: leaving without it");
+        }
+"""
 count = 1
+
+[[rule]]
+phase = "after"
+why = "... and its test, over upstream's frame driver"
+files = "apps/facthorypage/src/main.rs"
+find = "    use serde_json::json;\n\n    /// The app, its frame driver and the sender of its intake.\n"
+replace = "    use serde_json::json;\n\n    mod leaving;\n\n    /// The app, its frame driver and the sender of its intake.\n"
+count = 1
+
+[[copy]]
+from = "dock/leaving_tests.rs"
+to = "apps/facthorypage/src/smoke/leaving.rs"
+
+[[rule]]
+phase = "after"
+why = "The recovery worker has a few seconds as the app ends, then its copies stay as they are: they hold all but the last seconds of unsaved work, and one that is no longer needed is only offered again"
+files = "crates/engine/src/recovery/desktop.rs"
+find = "    pub held: Option<(Box<Snapshot>, Request)>,\n}\n"
+replace = "    pub held: Option<(Box<Snapshot>, Request)>,\n    /// Until when a wait for the worker may last, once the app ends.\n    pub until: Option<Instant>,\n}\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... none while it runs"
+files = "crates/engine/src/recovery/desktop.rs"
+find = "closed: Vec::new(), held: None })"
+replace = "closed: Vec::new(), held: None, until: None })"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... and one that did not answer counts as gone"
+files = "crates/engine/src/recovery/desktop.rs"
+find = "            self.rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)\n"
+replace = """
+            match self.until {
+                None => self.rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected),
+                Some(until) => self.rx.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| mpsc::TryRecvError::Disconnected),
+            }
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... from the moment the app ends"
+files = "crates/engine/src/recovery.rs"
+find = "        if let Some(mut r) = self.recovery.take() {\n            if let Some(e) = r.receive(true) {\n                self.apply_recovery(&mut r, e);\n            }\n            let mut discards"
+replace = "        if let Some(mut r) = self.recovery.take() {\n            r.until = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));\n            if let Some(e) = r.receive(true) {\n                self.apply_recovery(&mut r, e);\n            }\n            let mut discards"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... with a test"
+files = "crates/engine/src/recovery/desktop/tests.rs"
+find = "\nstruct Temp(PathBuf);\n"
+replace = "\nmod exit;\n\nstruct Temp(PathBuf);\n"
+count = 1
+
+[[copy]]
+from = "dock/recovery_exit_tests.rs"
+to = "crates/engine/src/recovery/desktop/tests/exit.rs"
 
 # ---------------------------------------------------------------------------------------------
 

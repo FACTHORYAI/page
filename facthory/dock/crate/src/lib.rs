@@ -8,6 +8,13 @@
 //! itself, and otherwise the click is kept for the app ([`Dock::take_click`]), which opens a
 //! window if it has none.
 //!
+//! Two more things about the app as a whole are answered here, because they need AppKit as well:
+//! - Quit in winit's own application menu ends the process at once, before the app can ask about
+//!   unsaved work. [`Dock::take_over_quit`] points that item at this crate, and the app reads the
+//!   request ([`Dock::take_quit`]). An app with a menu of its own needs neither.
+//! - A window that is hidden in full screen leaves its black space behind.
+//!   [`Dock::fills_screen`] says until when a window is in full screen or on its way out of it.
+//!
 //! The crate is empty on other systems.
 #![cfg(target_os = "macos")]
 #![allow(unsafe_code)]
@@ -15,8 +22,9 @@
 use std::cell::Cell;
 
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::NSApplication;
+use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSWindowStyleMask};
 use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, ns_string};
 
 /// `kCoreEventClass`, the class of the events every app answers.
@@ -39,6 +47,10 @@ fn answer(on_screen: bool, minimized: bool) -> Answer {
 
 struct State {
     clicked: Cell<bool>,
+    /// Quit was chosen in the application menu.
+    quit: Cell<bool>,
+    /// A window is on its way out of full screen.
+    leaving: Cell<bool>,
     wake: Box<dyn Fn()>,
 }
 
@@ -75,8 +87,34 @@ define_class!(
                 }
             }
         }
+
+        // SAFETY: a menu item's action takes its sender and returns nothing.
+        #[unsafe(method(quit:))]
+        fn quit(&self, _: Option<&AnyObject>) {
+            self.ivars().quit.set(true);
+            (self.ivars().wake)();
+        }
+
+        // SAFETY: a notification's selector takes the notification and returns nothing.
+        #[unsafe(method(leavesFullScreen:))]
+        fn leaves_full_screen(&self, _: &NSNotification) {
+            self.ivars().leaving.set(true);
+        }
+
+        // SAFETY: a notification's selector takes the notification and returns nothing.
+        #[unsafe(method(leftFullScreen:))]
+        fn left_full_screen(&self, _: &NSNotification) {
+            self.ivars().leaving.set(false);
+            (self.ivars().wake)();
+        }
     }
 );
+
+/// The item of the application menu that ends the process, if `menubar` has one.
+fn quit_item(menubar: &NSMenu) -> Option<Retained<NSMenuItem>> {
+    let menu = menubar.itemArray().iter().next()?.submenu()?;
+    menu.itemArray().iter().find(|item| item.action() == Some(sel!(terminate:)))
+}
 
 impl Handler {
     fn register(&self) {
@@ -99,16 +137,26 @@ impl Dock {
     /// Call it on the main thread before the event loop starts; `None` on any other thread.
     pub fn install(wake: impl Fn() + 'static) -> Option<Dock> {
         let mtm = MainThreadMarker::new()?;
-        let handler = Handler::alloc(mtm).set_ivars(State { clicked: Cell::new(false), wake: Box::new(wake) });
+        let handler = Handler::alloc(mtm).set_ivars(State {
+            clicked: Cell::new(false),
+            quit: Cell::new(false),
+            leaving: Cell::new(false),
+            wake: Box::new(wake),
+        });
         // SAFETY: `init` is NSObject's, and the class's own state is set.
         let handler: Retained<Handler> = unsafe { msg_send![super(handler), init] };
         // AppKit registers its own answers while the app launches, so ours is registered again
         // before and after that ends.
-        for name in [ns_string!("NSApplicationWillFinishLaunchingNotification"), ns_string!("NSApplicationDidFinishLaunchingNotification")] {
+        for (name, selector) in [
+            (ns_string!("NSApplicationWillFinishLaunchingNotification"), sel!(launching:)),
+            (ns_string!("NSApplicationDidFinishLaunchingNotification"), sel!(launching:)),
+            (ns_string!("NSWindowWillExitFullScreenNotification"), sel!(leavesFullScreen:)),
+            (ns_string!("NSWindowDidExitFullScreenNotification"), sel!(leftFullScreen:)),
+        ] {
             // SAFETY: the selector takes a notification; `Dock` removes the observer before the
             // handler goes.
             unsafe {
-                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(&handler, sel!(launching:), Some(name), None);
+                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(&handler, selector, Some(name), None);
             }
         }
         handler.register();
@@ -118,6 +166,32 @@ impl Dock {
     /// Whether the Dock icon was clicked since the last call.
     pub fn take_click(&self) -> bool {
         self.0.ivars().clicked.take()
+    }
+
+    /// Points Quit in winit's application menu at the app, so that it can ask about unsaved work
+    /// first ([`Dock::take_quit`]). winit makes that menu while the app launches: call this in each
+    /// frame, from the first; it does nothing once it is done. Whether the item is the app's now.
+    pub fn take_over_quit(&self) -> bool {
+        let app = NSApplication::sharedApplication(self.0.mtm());
+        let Some(item) = app.mainMenu().and_then(|menubar| quit_item(&menubar)) else { return false };
+        // SAFETY: `quit:` is a method of the handler with an action's signature. The item does not
+        // keep its target alive: `Dock` does, for as long as the event loop runs.
+        unsafe {
+            item.setTarget(Some(&self.0));
+            item.setAction(Some(sel!(quit:)));
+        }
+        true
+    }
+
+    /// Whether Quit was chosen in the application menu since the last call.
+    pub fn take_quit(&self) -> bool {
+        self.0.ivars().quit.take()
+    }
+
+    /// Whether a window of the app is in full screen, or still leaving it.
+    pub fn fills_screen(&self) -> bool {
+        let app = NSApplication::sharedApplication(self.0.mtm());
+        self.0.ivars().leaving.get() || app.windows().iter().any(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen))
     }
 }
 

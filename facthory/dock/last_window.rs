@@ -7,26 +7,41 @@
 //! Windows and Linux keep upstream's way ([`WordApp::keep_running_without_windows`] is not
 //! called there).
 //!
-//! The last window's close asks about unsaved changes as a quit does, through the same close
-//! decision, which then closes the documents and answers "stay": the root, which has no window of
-//! its own (`windowless_root`), goes on running the app's logic.
+//! The last window's close is its document's, as any other window's is (File › Close): it asks
+//! about that document alone, and a document opened meanwhile keeps its own window. Once no
+//! document is left, no window is: the root, which has no window of its own (`windowless_root`),
+//! goes on running the app's logic.
+//!
+//! Two rules of a quit are here as well, on every system: it asks again about a document that was
+//! edited while it asked about another, and a print job that never ends holds it for a while, not
+//! for ever.
 
+use craft::platform::clock::monotonic_ms;
 use craft::ui::shell::embed::CloseDecision;
 use serde_json::json;
 
 use crate::WordApp;
+
+/// How long a quit waits for a print job before it asks whether to go on without it.
+pub(crate) const PRINT_LIMIT_MS: f64 = 15_000.0;
 
 /// The state [`crate::windows::Windows`] keeps of its last window.
 #[derive(Default)]
 pub(crate) struct LastWindow {
     /// The app goes on without a window when the last one closes.
     keeps_app: bool,
-    /// The last window's close button was pressed, and its documents are being asked about.
+    /// The last window's close button was pressed, and its document is closing or asked about.
     closing: bool,
     /// No window is open.
     none: bool,
     /// The app started without a window: the first one still offers recovered documents.
     fresh: bool,
+    /// The document whose changes a quit discards, which stays open until the app ends, at that
+    /// revision.
+    discarded: Option<(u64, u64)>,
+    /// Since when the running print job has been going, and whether a quit waits for it.
+    printing: Option<f64>,
+    quit_waits: bool,
 }
 
 impl WordApp {
@@ -53,74 +68,65 @@ impl WordApp {
     /// Opens a window when none is: the Start screen, or a blank document where that screen is
     /// turned off. Does nothing while a window is open.
     pub fn show_a_window(&mut self) {
-        if !std::mem::take(&mut self.windows.last.none) {
+        if !self.windows.last.none {
             return;
         }
-        self.windows.last_window_returns();
+        self.a_window_returns();
         if !self.start_screen()
             && let Err(e) = self.run("file.new", json!({}))
         {
             log::warn!("a new window: {e}");
         }
-        if std::mem::take(&mut self.windows.last.fresh) {
-            self.recovery_seen = false;
-        }
+    }
+
+    fn a_window_returns(&mut self) {
+        self.windows.last.none = false;
+        self.windows.last_window_returns();
         if let Some(ctx) = &self.ctx {
             ctx.request_repaint();
         }
     }
 
     /// The last window's close button was pressed: whether the root may be asked to close, as
-    /// [`WordApp::close_requested`] answers. Where the app stays, that close ends with the window.
+    /// [`WordApp::close_requested`] answers. Where the app stays, the document closes alone, and
+    /// [`WordApp::draws_no_window`] sees whether that was the last.
     pub(crate) fn last_window_may_close(&mut self) -> bool {
-        self.windows.last.closing = self.windows.last.keeps_app;
-        let may = self.close_requested();
-        if !may && self.closing.is_none() {
-            self.last_window_stays();
+        if !self.windows.last.keeps_app {
+            return self.close_requested();
         }
-        may
+        self.windows.last.closing = true;
+        if self.has_document()
+            && let Err(e) = self.run("file.close", json!({}))
+        {
+            log::warn!("closing the last window: {e}");
+        }
+        false
     }
 
-    /// The close of the last window was cancelled, or a quit takes its place.
+    /// The close of the last window was cancelled.
     pub(crate) fn last_window_stays(&mut self) {
         self.windows.last.closing = false;
+        self.windows.last.discarded = None;
     }
 
-    /// The answer to a close of the root that ends with the last window, `None` for one that ends
-    /// the app. A root without a window is asked to close by the last window's close, by a quit
-    /// (`quit_requested`), and by the framework once no document window is left, which is no
-    /// reason to end here.
+    /// A quit while the last window's close asks about its document: that question goes, and the
+    /// quit asks about every document.
+    pub(crate) fn quit_takes_over(&mut self) {
+        if std::mem::take(&mut self.windows.last.closing) {
+            self.cancel_closing();
+        }
+    }
+
+    /// The answer to a close of the root that does not end the app, `None` for one that does. A
+    /// root without a window is asked to close by a quit (`quit_requested`), and by the framework
+    /// once no document window is left, which is no reason to end where the app stays.
     pub(crate) fn last_window_decision(&mut self) -> Option<CloseDecision> {
-        if !self.windows.last.keeps_app {
-            return None;
-        }
-        if !self.windows.last.closing {
-            return (!self.quit_requested).then_some(CloseDecision::Hold);
-        }
-        if self.close_requested() {
-            self.leave_without_window();
-        } else if self.closing.is_none() {
-            self.last_window_stays();
-        }
-        Some(CloseDecision::Hold)
+        (self.windows.last.keeps_app && !self.quit_requested).then_some(CloseDecision::Hold)
     }
 
-    /// Every document is answered for: they close, and no window is left.
+    /// No document is open, and no window is.
     fn leave_without_window(&mut self) {
-        self.last_window_stays();
-        self.quit_requested = false;
-        self.quit_recheck = false;
-        let shown = self.session.document_id();
-        for id in self.session.documents().into_iter().map(|d| d.id).filter(|&id| id != shown) {
-            if let Err(e) = self.session.close_document(id) {
-                log::warn!("closing document {id}: {e}");
-            }
-        }
-        if self.has_document()
-            && let Err(e) = self.close_shown_document()
-        {
-            log::warn!("closing document {shown}: {e}");
-        }
+        self.windows.last.closing = false;
         self.recovery_seen = true;
         self.no_document = Some(self.session.document_id());
         self.session.release_untitled_name();
@@ -129,13 +135,102 @@ impl WordApp {
         log::info!("no window is open; the app stays in the Dock");
     }
 
-    /// Whether this frame draws no window. A document opened meanwhile (by an agent) brings the
-    /// window back.
+    /// Whether this frame draws no window: from the one after the last document closed with its
+    /// window, until a document is opened (by an agent) or a window is asked for.
     pub(crate) fn draws_no_window(&mut self) -> bool {
-        if self.windows.last.none && (self.has_document() || self.session.documents().len() > 1) {
-            self.windows.last.none = false;
-            self.windows.last_window_returns();
+        let nothing_open = !self.has_document() && self.session.documents().len() <= 1;
+        // While the close asks, or saves, its operation goes on (`closing`).
+        if self.windows.last.closing && self.closing.is_none() {
+            self.windows.last.closing = false;
+            if nothing_open {
+                self.leave_without_window();
+            }
+        }
+        if self.windows.last.none && !nothing_open {
+            self.a_window_returns();
         }
         self.windows.last.none
+    }
+
+    /// The documents a quit still has to ask about: not the one it was just told to discard, which
+    /// stays open until the app ends, unless it was edited since.
+    pub(crate) fn unanswered_documents(&self) -> Vec<u64> {
+        let mut documents = self.unsaved_documents();
+        if let Some((discarded, revision)) = self.windows.last.discarded {
+            let edited = discarded == self.session.document_id() && self.session.rev() != revision;
+            documents.retain(|&d| d != discarded || edited);
+        }
+        documents
+    }
+
+    /// A quit discards the changes of the shown document, the only one open, which stays open.
+    pub(crate) fn quit_discards_shown(&mut self) {
+        self.windows.last.discarded = Some((self.session.document_id(), self.session.rev()));
+    }
+
+    /// Whether a print job holds the quit: for [`PRINT_LIMIT_MS`] at most, then the person decides.
+    pub(crate) fn print_holds_quit(&mut self) -> bool {
+        if !self.printing.busy() {
+            return false;
+        }
+        // The message, or the question, needs a window.
+        self.show_a_window();
+        self.windows.last.quit_waits = true;
+        self.status(tl!("Wait for the print job to finish submitting before closing."));
+        self.watch_print_hold();
+        true
+    }
+
+    /// Each frame: asks about a quit that has waited for a print job long enough.
+    pub(crate) fn watch_print_hold(&mut self) {
+        if !self.printing.busy() {
+            (self.windows.last.printing, self.windows.last.quit_waits) = (None, false);
+            return;
+        }
+        let since = *self.windows.last.printing.get_or_insert_with(monotonic_ms);
+        if self.quit_requested {
+            // What is edited while the quit waits is asked about once it goes on.
+            self.quit_recheck = true;
+            self.windows.last.quit_waits = true;
+        }
+        if !self.windows.last.quit_waits {
+            return;
+        }
+        let left = since + PRINT_LIMIT_MS - monotonic_ms();
+        if left <= 0.0 {
+            self.windows.last.quit_waits = false;
+            self.quit_requested = false;
+            crate::dialogs::quit_over_print::open(self);
+        } else if let Some(ctx) = &self.ctx {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left / 1000.0));
+        }
+    }
+
+    /// Quits without waiting for the print job. A job that has not reached the printer is
+    /// cancelled as the app ends, and nothing more is heard of it.
+    pub(crate) fn quit_over_print(&mut self) {
+        let old = std::mem::take(&mut self.printing);
+        self.printing.settings = old.settings;
+        self.printing.printers = old.printers;
+        self.quit();
+    }
+
+    /// Each frame: the first document after a start without a window offers what an earlier run
+    /// left unsaved, also when it is an agent's. The Recover page needs a document to show over.
+    pub(crate) fn offer_recovery_late(&mut self) {
+        if !self.windows.last.fresh || self.windows.last.none || !self.has_document() || !self.session.recovery_ready() {
+            return;
+        }
+        self.windows.last.fresh = false;
+        if !self.session.recovery_documents().is_empty() {
+            self.ui.backstage = true;
+            self.ui.backstage_page = "recover".into();
+        }
+    }
+
+    /// Tests: the running print job has been going for `ms` milliseconds.
+    #[cfg(test)]
+    pub(crate) fn print_job_is_old(&mut self, ms: f64) {
+        self.windows.last.printing = Some(monotonic_ms() - ms);
     }
 }

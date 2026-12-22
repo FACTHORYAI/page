@@ -118,11 +118,17 @@ def main() -> int:
         feed["rollout"] = STAGED
     (out / "latest.json").write_text(json.dumps(feed, indent=2) + "\n", encoding="utf-8")
 
-    upstream_notes = f"{upstream['repository']}/releases/tag/v{version}"
+    # The number may be ours (version.py): the notes say which upstream version it is based on.
+    release = brand.get("release", {})
+    ours = version == release.get("version")
+    base_version = release["upstream"] if ours else version
+    upstream_notes = f"{upstream['repository']}/releases/tag/v{base_version}"
+    new = f"What is new in this version: {release['new']}\n\n" if ours else ""
     rows = "\n".join(f"| `{n}` | `{h}` |" for n, h in sums.items())
     (dist / "NOTES.md").write_text(
-        f"{name} {version}, based on {upstream['name']} {version} by the {upstream['team']}: "
+        f"{name} {version}, based on {upstream['name']} {base_version} by the {upstream['team']}: "
         f"what changed is in [{upstream['name']}'s release notes]({upstream_notes}).\n\n"
+        f"{new}"
         f"Check a download against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing`).\n\n"
         f"| File | SHA-256 |\n| ---- | ------- |\n{rows}\n",
         encoding="utf-8",

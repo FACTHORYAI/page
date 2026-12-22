@@ -17,10 +17,15 @@
 //!   under `%LOCALAPPDATA%\Programs`) or for everyone (under Program Files).
 //! - Linux: the new AppImage replaces this one (`$APPIMAGE`), when its folder is writable.
 //!
+//! Whether this copy can take the update's place is looked at before the download, and a version is
+//! downloaded by itself once a day at most, across restarts (`tried` in `update.json`): a copy where
+//! the install does not take says so instead of downloading it at every start. Check for Updates
+//! tries at once.
+//!
 //! Which copies a release reaches is the feed's to say: its `rollout` is a share of copies, or
 //! shares by hours since `published`, against this copy's own lasting bucket, 0 to 99. A release
 //! is offered to every copy at once today (`release.py`). Check for Updates takes a release at any
-//! share but none: a share of 0 is a halted release, or a feed that does not say what it means. A
+//! share but none: a share of 0 is a halted release. A
 //! version that is downloaded and then halted is dropped at the next read.
 //!
 //! A .deb or .rpm install gets a notice that the system's updates install the new version (from
@@ -62,6 +67,9 @@ pub const WITHOUT_WINDOW: &str = "--without-window";
 /// The largest feed and file read; the feed states each file's size, which is checked.
 const FEED_MAX: u64 = 64 * 1024;
 const FILE_MAX: u64 = 2 * 1024 * 1024 * 1024;
+
+/// How long the process may take to end once it leaves ([`end_within`]).
+pub const END_LIMIT: Duration = Duration::from_secs(10);
 
 /// How the last check went.
 #[derive(Clone, Debug, PartialEq)]
@@ -288,6 +296,7 @@ pub fn notice(ctx: &egui::Context, german: bool, quitting: bool) -> bool {
 /// Whether a ready update installs now because no window is open (macOS): the app then quits, and
 /// starts again without a window. Call it each frame of the app's logic; `no_window` says that no
 /// window, and so no document, is open.
+#[allow(clippy::disallowed_methods)] // the desktop app (native only): wasm never runs it
 pub fn idle(ctx: &egui::Context, no_window: bool) -> bool {
     let Some(mut s) = shared() else { return false };
     if s.ctx.is_none() {
@@ -324,11 +333,44 @@ pub fn starts_without_window() -> bool {
 /// Turns the updater off for the rest of this process: nothing is checked, offered or installed.
 /// For a process that still carries another program's AppImage variables, which an install would
 /// take for this copy's file and replace (upstream #5653). Call it before `start`.
+#[allow(dead_code)] // for the apps that ship as an AppImage with a launcher of their own
 pub fn disable() {
     DISABLED.store(true, Ordering::Relaxed);
 }
 
-/// Installs a downloaded update, if there is one; call as the app quits, once it has saved.
+/// Ends the process if it has not ended by itself `limit` from now. Call it first as the app
+/// leaves: a worker or a printer that does not answer must not keep an app without a window in the
+/// Dock, nor hold the update that waits for its end. What the app saves is written before that, or
+/// by renaming a finished file, so nothing is left half done.
+pub fn end_within(limit: Duration) {
+    let watch = move || {
+        std::thread::sleep(limit);
+        log::error!("the app did not end within {} s: ending it", limit.as_secs());
+        // `exit` runs what the system's libraries registered for the end, which may wait as well.
+        let _ = std::thread::Builder::new().spawn(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            std::process::abort();
+        });
+        std::process::exit(0);
+    };
+    if let Err(e) = std::thread::Builder::new().name("exit-watch".into()).spawn(watch) {
+        log::warn!("no watch over the exit: {e}");
+    }
+}
+
+/// Runs `wait` on a thread of its own and waits for it `limit` at most; whether it ended.
+#[allow(dead_code)] // for the apps that wait for a print job as they leave
+pub fn wait_at_most(limit: Duration, wait: impl FnOnce() + Send + 'static) -> bool {
+    let (done, ended) = std::sync::mpsc::channel();
+    let run = move || {
+        wait();
+        let _ = done.send(());
+    };
+    std::thread::Builder::new().name("exit-wait".into()).spawn(run).is_ok() && ended.recv_timeout(limit).is_ok()
+}
+
+/// Hands a downloaded update, if there is one, to a process that installs it once this one has
+/// ended; call as the app quits, before anything that waits.
 pub fn on_exit() {
     if DISABLED.load(Ordering::Relaxed) {
         return;
@@ -624,7 +666,9 @@ fn decide(offered: &str, share: u8, copy: &Copy<'_>) -> Step {
 }
 
 fn check(name: &str, feed_url: &str, settings: &Path, downloads: &Path, asked: bool) -> Result<(), Failure> {
-    let bytes = fetch(feed_url, FEED_MAX, None, "=https").map_err(|detail| Failure { why: Why::Connection, detail })?;
+    let began = now();
+    let bytes = fetch(feed_url, FEED_MAX, None, "=https")
+        .map_err(|f| Failure { why: if f.why == Why::Damaged { Why::Feed } else { f.why }, detail: f.detail })?;
     let feed = Feed::parse(&bytes, feed_url, platform()).map_err(|detail| Failure { why: Why::Feed, detail })?;
     let share = feed.rollout.share(now());
     let saved = Saved::load(settings);
@@ -639,28 +683,56 @@ fn check(name: &str, feed_url: &str, settings: &Path, downloads: &Path, asked: b
                 s.phase = Phase::UpToDate;
             });
         }
-        Step::Download => return take(name, feed, downloads),
+        Step::Download => {
+            let tried = saved.tried.filter(|_| !asked);
+            return match held_back(tried.as_ref(), &feed.version, began) {
+                None => take(name, feed, settings, downloads, began),
+                Some(downloaded) => {
+                    log::info!("updates: {name} {} was tried within the day", feed.version);
+                    // One that was downloaded did not install here: the person gets it by hand.
+                    let phase = if downloaded { feed.available() } else { Phase::Idle };
+                    change(|s| s.phase = phase);
+                    Ok(())
+                }
+            };
+        }
     }
     Ok(())
 }
 
+/// Whether `version` was already tried within the day before `now`, and then whether it had been
+/// downloaded.
+fn held_back(tried: Option<&Tried>, version: &str, now: u64) -> Option<bool> {
+    tried.filter(|t| t.version == version && now >= t.at && now - t.at < INTERVAL).map(|t| t.downloaded)
+}
+
 /// Downloads the version `feed` names and readies it, or says that it exists where this copy can't
 /// install it.
-fn take(name: &str, feed: Feed, downloads: &Path) -> Result<(), Failure> {
+fn take(name: &str, feed: Feed, settings: &Path, downloads: &Path, began: u64) -> Result<(), Failure> {
+    let available = feed.available();
     let version = feed.version;
     log::info!("updates: {name} {version} is available");
-    let available = Phase::Available { version: version.clone(), page: feed.page, packaged: packaged() };
-    let (Some(asset), Some(method)) = (feed.asset, Method::for_this_copy(name)) else {
+    let method = Method::for_this_copy(name).filter(|method| {
+        let fits = method.fits();
+        if let Err(e) = &fits {
+            log::warn!("updates: {name} {version} can't install itself here: {e}");
+        }
+        fits.is_ok()
+    });
+    let (Some(asset), Some(method)) = (feed.asset, method) else {
         change(|s| {
             s.phase = available;
             s.hidden = false;
         });
         return Ok(());
     };
+    let tried = |downloaded| Saved::update(settings, |s| s.tried = Some(Tried { version: version.clone(), at: began, downloaded }));
+    tried(false);
     change(|s| s.phase = Phase::Downloading { version: version.clone() });
     std::fs::create_dir_all(downloads).map_err(|e| Failure { why: Why::Disk, detail: format!("{}: {e}", downloads.display()) })?;
     let file = downloads.join(&asset.name);
     download(&asset, &file, "=https")?;
+    tried(true);
     // The file about to be staged takes the place of an earlier version's.
     change(|s| s.ready = None);
     let prepared = method.prepare(&file, downloads);
@@ -724,12 +796,12 @@ enum Rollout {
 impl Rollout {
     /// The feed's `rollout`: none offers the update to every copy (feeds from before staged
     /// releases); a whole number is a fixed share; a list of `[hours, share]` steps counts from
-    /// `published` (seconds since 1970). Anything malformed holds the update back, so a broken
-    /// feed never offers it to everyone.
-    fn parse(rollout: Option<&serde_json::Value>, published: Option<&serde_json::Value>) -> Rollout {
-        let Some(rollout) = rollout else { return Rollout::Fixed(100) };
+    /// `published` (seconds since 1970). Anything malformed is `None`: the check failed, so a broken
+    /// feed offers the update to nobody and nobody is told that there is none.
+    fn parse(rollout: Option<&serde_json::Value>, published: Option<&serde_json::Value>) -> Option<Rollout> {
+        let Some(rollout) = rollout else { return Some(Rollout::Fixed(100)) };
         if let Some(share) = rollout.as_u64() {
-            return Rollout::Fixed(u8::try_from(share.min(100)).unwrap_or(100));
+            return Some(Rollout::Fixed(u8::try_from(share.min(100)).unwrap_or(100)));
         }
         let steps: Option<Vec<(u64, u8)>> = rollout.as_array().and_then(|list| {
             list.iter()
@@ -743,8 +815,8 @@ impl Rollout {
         });
         let rising = |s: &[(u64, u8)]| s.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0 && a.1 <= b.1));
         match (steps, published.and_then(|p| p.as_u64())) {
-            (Some(steps), Some(published)) if !steps.is_empty() && rising(&steps) => Rollout::Steps { published, steps },
-            _ => Rollout::Fixed(0),
+            (Some(steps), Some(published)) if !steps.is_empty() && rising(&steps) => Some(Rollout::Steps { published, steps }),
+            _ => None,
         }
     }
 
@@ -760,7 +832,7 @@ impl Rollout {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Asset {
     name: String,
     url: String,
@@ -769,6 +841,11 @@ struct Asset {
 }
 
 impl Feed {
+    /// The notice for a copy that can't install the version itself.
+    fn available(&self) -> Phase {
+        Phase::Available { version: self.version.clone(), page: self.page.clone(), packaged: packaged() }
+    }
+
     /// Reads the feed fetched from `feed_url`. Only this app's release files are taken, from where
     /// the feed is (`Home`), under plain file names.
     fn parse(bytes: &[u8], feed_url: &str, platform: Option<&str>) -> Result<Feed, String> {
@@ -786,7 +863,7 @@ impl Feed {
             let sum = sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit());
             (plain && ours && sum && size > 0 && size <= FILE_MAX).then(|| Asset { name: name.into(), url: url.into(), sha256, size })
         });
-        let rollout = Rollout::parse(v.get("rollout"), v.get("published"));
+        let rollout = Rollout::parse(v.get("rollout"), v.get("published")).ok_or("the feed's rollout is not one")?;
         let page = home.page(&version, v.get("notes").and_then(|n| n.as_str()));
         Ok(Feed { page, version, asset, rollout })
     }
@@ -865,6 +942,17 @@ struct Saved {
     bucket: Option<u8>,
     /// The version that was last installed by itself while no window was open.
     unattended: Option<String>,
+    tried: Option<Tried>,
+}
+
+/// The last download that was begun.
+#[derive(Clone, Debug, PartialEq)]
+struct Tried {
+    version: String,
+    /// When its check began, in seconds since 1970.
+    at: u64,
+    /// The file arrived whole: a copy that still runs an earlier version could not install it.
+    downloaded: bool,
 }
 
 impl Saved {
@@ -879,6 +967,10 @@ impl Saved {
             skip: v.get("skip").and_then(|s| s.as_str()).map(str::to_owned),
             bucket: v.get("bucket").and_then(|b| b.as_u64()).filter(|&b| b < 100).and_then(|b| u8::try_from(b).ok()),
             unattended: v.get("unattended").and_then(|s| s.as_str()).map(str::to_owned),
+            tried: v.get("tried").and_then(|t| {
+                let version = t.get("version")?.as_str()?.to_owned();
+                Some(Tried { version, at: t.get("at")?.as_u64()?, downloaded: t.get("downloaded")?.as_bool()? })
+            }),
         }
     }
 
@@ -908,7 +1000,10 @@ impl Saved {
     fn update(settings: &Path, change: impl FnOnce(&mut Saved)) {
         let mut saved = Saved::load(settings);
         change(&mut saved);
-        let json = serde_json::json!({"enabled": saved.enabled, "skip": saved.skip, "bucket": saved.bucket, "unattended": saved.unattended});
+        let tried = saved.tried.map(|t| serde_json::json!({"version": t.version, "at": t.at, "downloaded": t.downloaded}));
+        let json = serde_json::json!({
+            "enabled": saved.enabled, "skip": saved.skip, "bucket": saved.bucket, "unattended": saved.unattended, "tried": tried,
+        });
         let path = Self::path(settings);
         let tmp = settings.join(format!(".update.json.{}.tmp", std::process::id()));
         let written =
@@ -931,7 +1026,7 @@ fn now() -> u64 {
 // Downloads.
 
 /// Fetches `url` over the protocols `proto` allows (curl's `--proto`): into `to`, or returned.
-fn fetch(url: &str, max: u64, to: Option<&Path>, proto: &str) -> Result<Vec<u8>, String> {
+fn fetch(url: &str, max: u64, to: Option<&Path>, proto: &str) -> Result<Vec<u8>, Failure> {
     let mut cmd = Command::new(tool("curl"));
     cmd.args(["--fail", "--location", "--silent", "--show-error", "--connect-timeout", "30"])
         // A stalled transfer gives up after a minute below 1 kB/s.
@@ -944,11 +1039,25 @@ fn fetch(url: &str, max: u64, to: Option<&Path>, proto: &str) -> Result<Vec<u8>,
     if let Some(to) = to {
         cmd.arg("--output").arg(to);
     }
-    let out = output(cmd.arg(url))?;
+    let out = started(cmd.arg(url)).map_err(|detail| Failure { why: Why::Connection, detail })?;
+    if !out.status.success() {
+        return Err(Failure { why: why_curl_failed(out.status.code()), detail: failed(&cmd, &out) });
+    }
     if out.stdout.len() as u64 > max {
-        return Err(format!("{url}: larger than {max} bytes"));
+        return Err(Failure { why: Why::Damaged, detail: format!("{url}: larger than {max} bytes") });
     }
     Ok(out.stdout)
+}
+
+/// What curl's exit code says went wrong.
+fn why_curl_failed(code: Option<i32>) -> Why {
+    match code {
+        // CURLE_WRITE_ERROR: the disk is full, or the folder can't be written.
+        Some(23) => Why::Disk,
+        // CURLE_FILESIZE_EXCEEDED: more than the feed says.
+        Some(63) => Why::Damaged,
+        _ => Why::Connection,
+    }
 }
 
 /// Downloads the asset to `file`, which holds it only once its size and SHA-256 match the feed.
@@ -957,8 +1066,7 @@ fn download(asset: &Asset, file: &Path, proto: &str) -> Result<(), Failure> {
     let _ = std::fs::remove_file(&part);
     let disk = |detail| Failure { why: Why::Disk, detail };
     let damaged = |detail| Failure { why: Why::Damaged, detail };
-    fetch(&asset.url, asset.size, Some(&part), proto).map_err(|detail| Failure { why: Why::Connection, detail })?;
-    let checked = sha256_file(&part).map_err(disk).and_then(|(size, sum)| {
+    let checked = fetch(&asset.url, asset.size, Some(&part), proto).and_then(|_| sha256_file(&part).map_err(disk)).and_then(|(size, sum)| {
         if size != asset.size {
             Err(damaged(format!("{}: {size} bytes, the feed says {}", asset.name, asset.size)))
         } else if sum != asset.sha256 {
@@ -1105,6 +1213,17 @@ impl Method {
         }
     }
 
+    /// Whether an update can take this copy's place, before it is downloaded: the folder takes a
+    /// new file, and on macOS the copy is signed, which the new version is compared with.
+    fn fits(&self) -> Result<(), String> {
+        match self {
+            Method::Bundle(bundle) => takes_a_file(bundle).and_then(|()| team_id(bundle)).map(|_| ()),
+            Method::AppImage(target) => takes_a_file(target),
+            // The installer asks for the rights it needs.
+            Method::Msi { .. } => Ok(()),
+        }
+    }
+
     /// Checks the downloaded `file` and readies it to install at quit.
     fn prepare(&self, file: &Path, downloads: &Path) -> Result<Install, String> {
         match self {
@@ -1174,6 +1293,15 @@ fn msi_scope(exe: &Path, program_files: &[PathBuf], local_app_data: Option<&Path
 fn staged_beside(path: &Path) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     path.with_file_name(format!(".{name}.update"))
+}
+
+/// Whether the folder of `path` takes a new entry. Tried rather than read from its permissions: a
+/// read-only volume and an access list don't show there.
+fn takes_a_file(path: &Path) -> Result<(), String> {
+    let probe = path.with_file_name(format!(".facthory-update-{}", std::process::id()));
+    std::fs::File::create_new(&probe).map_err(|e| format!("{}: {e}", probe.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 fn remove_any(path: &Path) {
@@ -1271,6 +1399,15 @@ fn swap_bundle(staged: &Path, bundle: &Path, restart: Restart, pid: u32, open: &
     cmd
 }
 
+/// Opens `target` once process `pid` has ended (Linux).
+fn open_after(target: &Path, pid: u32) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", r#"while kill -0 "$FACTHORY_PID" 2>/dev/null; do sleep 0.2; done; exec "$FACTHORY_TARGET""#])
+        .env("FACTHORY_PID", pid.to_string())
+        .env("FACTHORY_TARGET", target);
+    cmd
+}
+
 /// Starts the install, which waits for this process to end, and reopens the app as `restart` says.
 fn finish(install: &Install, restart: Restart) -> Result<(), String> {
     let pid = std::process::id();
@@ -1300,12 +1437,9 @@ if ($env:FACTHORY_RESTART -eq '1' -and ($p.ExitCode -eq 0 -or $p.ExitCode -eq 30
         }
         Install::AppImage { staged, target } => {
             // The running AppImage stays mounted from the file it opened, so the new one can take
-            // its name now.
+            // its name now. It opens once this process has ended, which still holds its files.
             std::fs::rename(staged, target).map_err(|e| format!("{}: {e}", target.display()))?;
-            if restart != Restart::No {
-                detach(&mut Command::new(target))?;
-            }
-            Ok(())
+            if restart == Restart::No { Ok(()) } else { detach(&mut open_after(target, pid)) }
         }
     }
 }
@@ -1329,10 +1463,18 @@ fn windows_tool(name: &str) -> PathBuf {
 
 /// Runs `cmd` to its end without a console window; an exit other than success is an error.
 fn output(cmd: &mut Command) -> Result<Output, String> {
+    let out = started(cmd)?;
+    if out.status.success() { Ok(out) } else { Err(failed(cmd, &out)) }
+}
+
+/// Runs `cmd` to its end without a console window, however it ends.
+fn started(cmd: &mut Command) -> Result<Output, String> {
     no_window(cmd);
-    let program = cmd.get_program().to_string_lossy().into_owned();
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("{program}: {e}"))?;
-    if out.status.success() { Ok(out) } else { Err(format!("{program}: {} {}", out.status, String::from_utf8_lossy(&out.stderr).trim())) }
+    cmd.stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))
+}
+
+fn failed(cmd: &Command, out: &Output) -> String {
+    format!("{}: {} {}", cmd.get_program().to_string_lossy(), out.status, String::from_utf8_lossy(&out.stderr).trim())
 }
 
 /// Starts `cmd` on its own, to outlive this process.
@@ -1498,19 +1640,89 @@ mod tests {
     #[test]
     fn saved_state_round_trips() {
         let dir = temp("saved");
-        let fresh = Saved { enabled: true, skip: None, bucket: None, unattended: None };
+        let fresh = Saved { enabled: true, skip: None, bucket: None, unattended: None, tried: None };
         assert_eq!(Saved::load(&dir), fresh);
         Saved::update(&dir, |s| s.unattended = Some("0.10.0".into()));
         Saved::update(&dir, |s| s.skip = Some("0.11.0".into()));
-        assert_eq!(Saved::load(&dir), Saved { enabled: true, skip: Some("0.11.0".into()), bucket: None, unattended: Some("0.10.0".into()) });
+        assert_eq!(
+            Saved::load(&dir),
+            Saved { enabled: true, skip: Some("0.11.0".into()), bucket: None, unattended: Some("0.10.0".into()), tried: None }
+        );
+        // The last attempt outlives a restart; one written half counts as none.
+        let tried = Tried { version: "0.11.0".into(), at: 1_800_000_000, downloaded: true };
+        Saved::update(&dir, |s| s.tried = Some(tried.clone()));
+        Saved::update(&dir, |s| s.skip = None);
+        assert_eq!(Saved::load(&dir).tried, Some(tried));
+        std::fs::write(dir.join("update.json"), r#"{"tried": {"version": "0.11.0"}}"#).unwrap();
+        assert_eq!(Saved::load(&dir).tried, None);
         std::fs::write(dir.join("update.json"), r#"{"enabled": false}"#).unwrap();
         assert!(!Saved::load(&dir).enabled);
         // The file of an earlier version, which spaced its checks by it.
         std::fs::write(dir.join("update.json"), r#"{"enabled": true, "last_check": 1766400000, "skip": null, "bucket": 7}"#).unwrap();
         assert_eq!(Saved::load(&dir), Saved { bucket: Some(7), ..fresh });
         std::fs::write(dir.join("update.json"), "garbage").unwrap();
-        assert_eq!(Saved::load(&dir), Saved { enabled: true, skip: None, bucket: None, unattended: None });
+        assert_eq!(Saved::load(&dir), Saved { enabled: true, skip: None, bucket: None, unattended: None, tried: None });
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_version_is_downloaded_by_itself_once_a_day_across_restarts() {
+        const AT: u64 = 1_800_000_000;
+        let tried = |downloaded| Tried { version: "0.11.0".into(), at: AT, downloaded };
+        assert_eq!(held_back(None, "0.11.0", AT), None);
+        for downloaded in [false, true] {
+            let tried = tried(downloaded);
+            assert_eq!(held_back(Some(&tried), "0.11.0", AT + 5), Some(downloaded), "the next start");
+            assert_eq!(held_back(Some(&tried), "0.11.0", AT + INTERVAL - 1), Some(downloaded));
+            assert_eq!(held_back(Some(&tried), "0.11.0", AT + INTERVAL), None, "a day later");
+            assert_eq!(held_back(Some(&tried), "0.12.0", AT + 5), None, "another version");
+            assert_eq!(held_back(Some(&tried), "0.11.0", AT - 5), None, "a clock set back");
+        }
+    }
+
+    /// Before anything is downloaded.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_cannot_take_this_copys_place_is_not_downloaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("fits");
+        let app = dir.join("app.AppImage");
+        std::fs::write(&app, b"old").unwrap();
+        assert_eq!(Method::AppImage(app.clone()).fits(), Ok(()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the try leaves nothing behind");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // root writes anywhere.
+        if std::fs::File::create_new(dir.join("x")).is_err() {
+            assert!(Method::AppImage(app.clone()).fits().is_err(), "a read-only folder");
+            assert!(Method::Bundle(app).fits().is_err());
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // An unsigned app has nothing to compare the new version with.
+        #[cfg(target_os = "macos")]
+        assert!(Method::Bundle(dir.join("Unsigned.app")).fits().is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A process that hangs as it leaves is ended. In a child: the test's own must go on.
+    #[test]
+    fn the_exit_has_a_limit() {
+        const CHILD: &str = "FACTHORY_TEST_EXIT_LIMIT";
+        if std::env::var_os(CHILD).is_some() {
+            end_within(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_secs(60));
+            std::process::exit(7);
+        }
+        let begun = Instant::now();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "facthory_update::tests::the_exit_has_a_limit", "--nocapture"])
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success() && begun.elapsed() < Duration::from_secs(30), "{status} after {:?}", begun.elapsed());
+
+        assert!(wait_at_most(Duration::from_secs(20), || {}));
+        assert!(!wait_at_most(Duration::from_millis(20), || std::thread::sleep(Duration::from_secs(5))), "one that hangs is left behind");
     }
 
     #[test]
@@ -1704,7 +1916,8 @@ mod tests {
         // A fixed share.
         assert_eq!(with(serde_json::json!(25), serde_json::Value::Null).share(PUBLISHED), 25);
         assert_eq!(with(serde_json::json!(250), serde_json::Value::Null).share(PUBLISHED), 100);
-        // Anything malformed holds the update back.
+        // Anything malformed is a check that failed: the update is offered to nobody, and nobody
+        // is told that there is none.
         for (odd, published) in [
             (serde_json::json!(-5), serde_json::json!(PUBLISHED)),
             (serde_json::json!(12.5), serde_json::json!(PUBLISHED)),
@@ -1718,7 +1931,10 @@ mod tests {
             (serde_json::json!([[0, 101]]), serde_json::json!(PUBLISHED)),
             (serde_json::json!([[0, 10, 5]]), serde_json::json!(PUBLISHED)),
         ] {
-            assert_eq!(with(odd.clone(), published).share(PUBLISHED + 900 * HOUR), 0, "{odd}");
+            let mut v: serde_json::Value = serde_json::from_slice(&feed("a", "b")).unwrap();
+            v["rollout"] = odd.clone();
+            v["published"] = published;
+            assert!(Feed::parse(v.to_string().as_bytes(), FEED_URL, None).is_err(), "{odd}");
         }
     }
 
@@ -1763,6 +1979,11 @@ mod tests {
         let short = Asset { size: size + 1, sha256, ..wrong };
         assert!(download(&short, &file, "=file").is_err());
         assert!(!file.exists());
+        // More than the feed says is damaged; a place that can't be written is the disk's fault.
+        let long = Asset { size: size - 1, ..short.clone() };
+        assert_eq!(download(&long, &file, "=file").unwrap_err().why, Why::Damaged);
+        assert_eq!(download(&short, &dir.join("missing").join("new.bin"), "=file").unwrap_err().why, Why::Disk);
+        assert_eq!([23, 63, 6, 28].map(|code| why_curl_failed(Some(code))), [Why::Disk, Why::Damaged, Why::Connection, Why::Connection]);
         // Only the protocols given.
         assert!(download(&short, &file, "=https").is_err());
         let _ = std::fs::remove_dir_all(dir);
