@@ -781,6 +781,286 @@ regex = true
 # the craft libraries (`HostedAbout`, crates/ui-patterns), which draws no logo of ours above the name;
 # facthory/ui/facthory_logo.rs stays in the patch set, unused, until the dialog offers a place for it.
 
+# ---------------------------------------------------------------------------------------------
+# macOS: the app stays in the Dock when its last window closes, and a click on its icon opens a
+# window again (facthory/dock/). Upstream quits with its last window and does not answer the click;
+# Windows and Linux keep that. The crate answers the click, `last_window.rs` is what the app does
+# without a window, and these rules call them.
+
+[[rule]]
+phase = "after"
+why = "The module for the last window's close"
+files = "crates/ui-egui/src/lib.rs"
+find = "pub(crate) mod language_packs;\n"
+replace = "pub(crate) mod language_packs;\nmod last_window;\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "Its state is the windows'"
+files = "crates/ui-egui/src/windows.rs"
+find = "    failed_open: Vec<u64>,\n}\n"
+replace = """
+    failed_open: Vec<u64>,
+    /// Whether the app goes on when the last window closes, and whether it has.
+    pub(crate) last: crate::last_window::LastWindow,
+}
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... and the window that returns opens in front, where the first one does"
+files = "crates/ui-egui/src/windows.rs"
+find = """
+            failed_open: Vec::new(),
+        }
+    }
+"""
+replace = """
+            failed_open: Vec::new(),
+            last: Default::default(),
+        }
+    }
+
+    /// The one entry shows in an OS window again after none was open: in front, and where the first window opens.
+    pub(crate) fn last_window_returns(&mut self) {
+        self.main_window = None;
+        if let Some(id) = self.list.active()
+            && let Some(w) = self.list.get_mut(id)
+        {
+            w.raise = true;
+        }
+    }
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "Quit ends the app, also while the last window's close asks about its document"
+files = "crates/ui-egui/src/windows.rs"
+find = "    pub fn quit(&mut self) -> bool {\n"
+replace = "    pub fn quit(&mut self) -> bool {\n        self.last_window_stays();\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "Without a window, none is drawn"
+files = "crates/ui-egui/src/windows.rs"
+find = "        let root = self.windows.root;\n        // A windowless root has no window"
+replace = "        if self.draws_no_window() {\n            self.after_windows();\n            return;\n        }\n        let root = self.windows.root;\n        // A windowless root has no window"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "The last window's close ends with the window where the app stays"
+files = "crates/ui-egui/src/windows.rs"
+find = "                    && self.close_requested()\n                    && let Some(ctx) = &self.ctx\n"
+replace = "                    && self.last_window_may_close()\n                    && let Some(ctx) = &self.ctx\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "Cancel in the Save Changes prompt keeps the last window"
+files = "crates/ui-egui/src/app/files.rs"
+find = "    fn cancel_closing(&mut self) {\n"
+replace = "    fn cancel_closing(&mut self) {\n        self.last_window_stays();\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "The root's close decision for the last window"
+files = "crates/ui-egui/src/app/files.rs"
+find = "        if self.raise_closing().is_some() {\n            return CloseDecision::Hold;\n        }\n"
+replace = """
+        if self.raise_closing().is_some() {
+            return CloseDecision::Hold;
+        }
+        if let Some(stay) = self.last_window_decision() {
+            return stay;
+        }
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "A file from the Finder opens in a window, and so does the message that it can't"
+files = "crates/ui-egui/src/app/files.rs"
+find = "        for item in intake.take() {\n"
+replace = "        for item in intake.take() {\n            if !matches!(item, Intake::Quit) {\n                self.show_a_window();\n            }\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "The tests of the last window use upstream's window rig"
+files = "crates/ui-egui/src/windows/tests.rs"
+find = "use crate::{Services, WordApp};\n"
+replace = "use crate::{Services, WordApp};\n\nmod last_window;\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "The app takes the crate that answers the Dock"
+files = "apps/facthorypage/Cargo.toml"
+find = "winit = { version = \"0.30\", default-features = false }\n"
+replace = """
+winit = { version = "0.30", default-features = false }
+# Facthory's: the clicks on a running app's Dock icon (facthory/dock/).
+facthory-dock = { path = "../../crates/dock" }
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... which has a place in the layers: it depends on no crate of the workspace"
+files = "xtask/src/layers.rs"
+find = "    (\"validate\", Class::Standalone),\n"
+replace = "    (\"validate\", Class::Standalone),\n    (\"facthory-dock\", Class::Standalone),\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "The app keeps the registration for the Dock's clicks"
+files = "apps/facthorypage/src/main.rs"
+find = "    native_menu: Option<craft::menu::NativeMenu>,\n"
+replace = """
+    native_menu: Option<craft::menu::NativeMenu>,
+    /// The clicks on the app's Dock icon, which open a window when none is open.
+    #[cfg(target_os = "macos")]
+    dock: Option<facthory_dock::Dock>,
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... which it makes before the event loop starts"
+files = "apps/facthorypage/src/main.rs"
+find = "    let _apple_events = craft::platform::open::apple_events::install(sender);\n"
+replace = """
+    let _apple_events = craft::platform::open::apple_events::install(sender);
+    #[cfg(target_os = "macos")]
+    let dock = facthory_dock::Dock::install({
+        let repaint = repaint.clone();
+        move || {
+            if let Some(ctx) = repaint.get() {
+                ctx.request_repaint();
+            }
+        }
+    });
+    // Started without a window, the app leaves the one in use in front.
+    #[cfg(target_os = "macos")]
+    if facthory_update::starts_without_window() {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        options.event_loop_builder = Some(Box::new(|b| {
+            b.with_activate_ignoring_other_apps(false);
+        }));
+    }
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... and hands to the app"
+files = "apps/facthorypage/src/main.rs"
+find = "            native_menu: native_menu::install(&ctx, &app),\n"
+replace = "            native_menu: native_menu::install(&ctx, &app),\n            #[cfg(target_os = \"macos\")]\n            dock,\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... and leaves out of the tests' app"
+files = "apps/facthorypage/src/main.rs"
+find = "                    native_menu: None,\n"
+replace = "                    native_menu: None,\n                    #[cfg(target_os = \"macos\")]\n                    dock: None,\n"
+count = 1
+
+[[rule]]
+phase = "after"
+why = "A click in the Dock opens a window, and a ready update installs while none is open"
+files = "apps/facthorypage/src/main.rs"
+find = "        self.app.logic(ctx);\n        #[cfg(target_os = \"macos\")]\n"
+replace = """
+        // Before the app's own logic, which quits: a click in the Dock opens a window when none is open.
+        #[cfg(target_os = "macos")]
+        if self.dock.as_ref().is_some_and(facthory_dock::Dock::take_click) {
+            self.app.show_a_window();
+        }
+        self.app.logic(ctx);
+        // An update that is ready installs while no window is open; the app starts again without one.
+        if facthory_update::idle(ctx, self.app.without_window()) {
+            self.app.quit();
+        }
+        #[cfg(target_os = "macos")]
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "macOS keeps the app when its last window closes"
+files = "apps/facthorypage/src/main.rs"
+find = "        // Nothing to open (no files, no sample, no control channel driving the editor): start\n"
+replace = """
+        // macOS: the app stays in the Dock when its last window closes, until it is quit.
+        if cfg!(target_os = "macos") && windowless_in_app.load(std::sync::atomic::Ordering::Relaxed) {
+            app.keep_running_without_windows();
+        }
+        // Nothing to open (no files, no sample, no control channel driving the editor): start
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "The start after an update that was installed without a window opens none"
+files = "apps/facthorypage/src/main.rs"
+find = "            app.start_screen();\n        }\n"
+replace = """
+            if facthory_update::starts_without_window() {
+                app.start_without_window();
+            } else {
+                app.start_screen();
+            }
+        }
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "... by its launch argument, which is no document"
+files = "apps/facthorypage/src/main.rs"
+find = "            \"--sample\" => sample = true,\n"
+replace = """
+            "--sample" => sample = true,
+            // The start after an update installed with no window open (`facthory_update::idle`).
+            facthory_update::WITHOUT_WINDOW => {}
+"""
+count = 1
+
+[[rule]]
+phase = "after"
+why = "The application menu's commands show in a window"
+files = "apps/facthorypage/src/native_menu.rs"
+find = "    for command in menu.take_clicks(ctx) {\n"
+replace = """
+    for command in menu.take_clicks(ctx) {
+        // With no window open, everything but Quit shows in one.
+        if command.id != "ui.quit" {
+            app.show_a_window();
+        }
+"""
+count = 1
+
+[[copy]]
+from = "dock/crate"
+to = "crates/dock"
+
+[[copy]]
+from = "dock/last_window.rs"
+to = "crates/ui-egui/src/last_window.rs"
+
+[[copy]]
+from = "dock/last_window_tests.rs"
+to = "crates/ui-egui/src/windows/tests/last_window.rs"
+
 # The updater (facthory/update/facthory_update.rs, copied below): its module and its calls from
 # main.rs. It needs no dependency the app lacks.
 [[rule]]
@@ -793,18 +1073,10 @@ count = 1
 
 [[rule]]
 phase = "after"
-why = "The updater starts with the window, in runs that keep preferences, once `disable` had its say (the branch of a stable window that turns the check on)"
+why = "The updater starts with the window, in runs that keep preferences, once `disable` had its say (the branch of a stable window that turns the check on); Help ▸ Check for Updates asks it, and its notice shows in the window in use"
 files = "apps/facthorypage/src/main.rs"
 find = "                facthory_update::disable();\n            }\n"
-replace = "                facthory_update::disable();\n            }\n            facthory_update::start(\"Facthory Page\", facthorypage_control_key::settings_dir().filter(|_| prefs::enabled()));\n"
-count = 1
-
-[[rule]]
-phase = "after"
-why = "The updater's notice"
-files = "apps/facthorypage/src/main.rs"
-find = "        self.app.ui(ui);\n"
-replace = "        self.app.ui(ui);\n        facthory_update::ui(ui.ctx());\n"
+replace = "                facthory_update::disable();\n            }\n            facthory_update::start(\"Facthory Page\", facthorypage_control_key::settings_dir().filter(|_| prefs::enabled()));\n            app.set_updater(facthorypage_ui_egui::updates_ui::Updater { check: facthory_update::check_now, notice: facthory_update::notice });\n"
 count = 1
 
 [[rule]]

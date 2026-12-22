@@ -1,50 +1,77 @@
 //! Facthory's updater: part of the Facthory patch set (`facthory/update/`), not of upstream.
 //! `facthory/rebrand.py` copies it into the app and calls it from `main.rs` (`brand.toml`).
 //!
-//! Once a day it reads the update feed of our releases (`latest.json`, which
-//! `facthory/release.py` writes and our download host serves). A new release reaches a growing share of copies: the feed's
-//! `rollout` schedule (shares by hours since `published`, fixed when the release is) against
-//! this copy's own lasting bucket, 0 to 99. When the feed names a newer version for this copy,
-//! it downloads this
-//! platform's file in the background and checks its size and SHA-256 against the feed and, on
-//! macOS and Windows, that the system accepts its signature and that the same developer signed it
-//! as this app. The new version then installs when the app quits; "Restart now" quits and opens it:
+//! At start and once a day while the app runs it reads the update feed of our releases
+//! (`latest.json`, which `facthory/release.py` writes and our download host serves); a read that
+//! failed is tried again within the hour. Help ▸ Check for Updates reads it there and then and
+//! shows how the check goes ([`notice`]). When the feed names a newer version for this copy, it
+//! downloads this platform's file in the background and checks its size and SHA-256 against the
+//! feed and, on macOS and Windows, that the system accepts its signature and that the same
+//! developer signed it as this app. The new version then installs when the app quits; "Restart to
+//! update" quits and opens it. On macOS, where the app stays in the Dock without a window, it also
+//! installs once no window has been open for a minute, and the app starts again without one
+//! ([`idle`]):
 //!
 //! - macOS: the new app bundle replaces this one, when its folder is writable.
 //! - Windows: the MSI upgrades the app it installed, for the current account (its default,
 //!   under `%LOCALAPPDATA%\Programs`) or for everyone (under Program Files).
 //! - Linux: the new AppImage replaces this one (`$APPIMAGE`), when its folder is writable.
 //!
+//! Which copies a release reaches is the feed's to say: its `rollout` is a share of copies, or
+//! shares by hours since `published`, against this copy's own lasting bucket, 0 to 99. A release
+//! is offered to every copy at once today (`release.py`). Check for Updates takes a release at any
+//! share but none: a share of 0 is a halted release, or a feed that does not say what it means. A
+//! version that is downloaded and then halted is dropped at the next read.
+//!
 //! A .deb or .rpm install gets a notice that the system's updates install the new version (from
 //! our apt and dnf repositories, `facthory/packages.py`); any other copy (the portable zips and
-//! tarballs, a read-only folder, an unsigned build) gets a notice with a link to the release. Builds without
-//! `FACTHORY_UPDATE_FEED` (every build but our release workflow's) never check, nor do runs
-//! without preferences, with `FACTHORY_UPDATES=off`, or with `"enabled": false` in `update.json`
-//! in the settings folder.
+//! tarballs, a read-only folder, an unsigned build) gets a notice with a link to the release. Builds
+//! without `FACTHORY_UPDATE_FEED` (every build but our release workflow's) never check, nor do runs
+//! without preferences or with `FACTHORY_UPDATES=off`; with `"enabled": false` in `update.json` in
+//! the settings folder, only Check for Updates does.
 //!
 //! Downloads go through the system's `curl`, which macOS, Windows 10 and later, and Linux
 //! desktops ship, so the app carries no TLS stack of its own; SHA-256 is here too, so the module
-//! needs no dependency beyond egui, serde_json and log, which every app has.
+//! needs no dependency beyond egui, serde_json and log, which every app has. Its words are here as
+//! well, in English and German: the interface catalogs are upstream's.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The update feed, set by the release workflow; builds without it never check.
 const FEED: Option<&str> = option_env!("FACTHORY_UPDATE_FEED");
+/// The releases' page, for a copy that can't check.
+const RELEASES: &str = "https://github.com/FACTHORYAI/page/releases/latest";
 /// This build's version, which the feed's must exceed.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Seconds between two reads of the feed, across restarts.
+/// Seconds between two reads of the feed while the app runs.
 const INTERVAL: u64 = 24 * 60 * 60;
+/// Seconds to the next read after one that failed (no network yet at start, say).
+const RETRY: u64 = 60 * 60;
+/// How often the wait for the next read looks at the clock: a wait stands still while the
+/// computer sleeps, the clock does not.
+const TICK: Duration = Duration::from_secs(5 * 60);
+/// How long no window has to be open before a ready update installs by itself, so that closing one
+/// window and opening the next is not interrupted.
+const UNATTENDED: Duration = Duration::from_secs(60);
+/// The launch argument of the start after such an install: no window opens.
+pub const WITHOUT_WINDOW: &str = "--without-window";
 /// The largest feed and file read; the feed states each file's size, which is checked.
 const FEED_MAX: u64 = 64 * 1024;
 const FILE_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
+/// How the last check went.
 #[derive(Clone, Debug, PartialEq)]
 enum Phase {
     Idle,
+    Checking,
+    UpToDate,
+    Downloading {
+        version: String,
+    },
     /// A newer version this copy can't install itself: the notice links to its release.
     /// `packaged`: the system's package manager updates this copy (a .deb or .rpm install).
     Available {
@@ -52,11 +79,36 @@ enum Phase {
         page: String,
         packaged: bool,
     },
-    /// Downloaded and checked: installs when the app quits.
-    Ready {
-        version: String,
-        install: Install,
-    },
+    Failed(Why),
+}
+
+/// Downloaded and checked: installs when the app quits.
+#[derive(Clone, Debug, PartialEq)]
+struct Ready {
+    version: String,
+    install: Install,
+}
+
+/// Why a check or a download did not work, as the notice says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// This build or run never checks.
+    Off,
+    /// No answer from the server, or the transfer broke off.
+    Connection,
+    /// The server's answer makes no sense.
+    Feed,
+    /// The file is not the one the feed describes.
+    Damaged,
+    /// The file could not be written.
+    Disk,
+}
+
+/// A failed step: what the notice says and what the log keeps.
+#[derive(Debug)]
+struct Failure {
+    why: Why,
+    detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,19 +130,41 @@ enum Method {
     AppImage(PathBuf),
 }
 
+/// Whether the app opens again once the update is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restart {
+    /// It was quit.
+    No,
+    /// "Restart to update".
+    Yes,
+    /// It ran without a window and goes on so.
+    WithoutWindow,
+}
+
 struct Shared {
     name: &'static str,
-    settings: PathBuf,
-    /// The window's context, from the first frame: the check repaints it when it finds an update.
+    /// `None` for a run without preferences, which never checks.
+    settings: Option<PathBuf>,
+    /// The window's context, from the first frame: the check repaints it when something changed.
     ctx: Option<egui::Context>,
     phase: Phase,
-    /// The notice was closed for this run.
+    ready: Option<Ready>,
+    /// The person asked for the check: its progress and a failure show too.
+    asked: bool,
+    /// The check asked for is still to be made.
+    due: bool,
+    /// The thread that checks runs.
+    running: bool,
+    /// The notice was closed.
     hidden: bool,
-    /// "Restart now": open the new version once it is installed.
-    restart: bool,
+    restart: Restart,
+    /// Since when no window has been open.
+    unattended: Option<Instant>,
 }
 
 static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
+/// Wakes the thread that checks when the person asks for a check.
+static ASKED: Condvar = Condvar::new();
 /// Set by `disable`: this process never checks for or installs an update.
 static DISABLED: AtomicBool = AtomicBool::new(false);
 
@@ -98,97 +172,153 @@ fn shared() -> Option<MutexGuard<'static, Shared>> {
     SHARED.get().map(|m| m.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Starts the daily check, unless this build or run doesn't update (see the module docs).
+/// Changes the shared state and shows it.
+fn change(f: impl FnOnce(&mut Shared)) {
+    let Some(mut s) = shared() else { return };
+    f(&mut s);
+    if let Some(ctx) = &s.ctx {
+        ctx.request_repaint();
+    }
+}
+
+/// Starts the checks, unless this build or run doesn't update (see the module docs).
 /// `name` is the app's name; `settings` its settings folder, `None` for a run without preferences.
 pub fn start(name: &'static str, settings: Option<PathBuf>) {
-    let (Some(feed), Some(settings)) = (FEED, settings) else { return };
-    if DISABLED.load(Ordering::Relaxed) {
-        log::info!("updates: off in this process");
-        return;
-    }
-    if std::env::var("FACTHORY_UPDATES").is_ok_and(|v| v.eq_ignore_ascii_case("off")) || !Saved::load(&settings).enabled {
-        log::info!("updates: off");
-        return;
-    }
-    let state = Shared { name, settings: settings.clone(), ctx: None, phase: Phase::Idle, hidden: false, restart: false };
+    let automatic = settings.as_deref().is_some_and(|s| Saved::load(s).enabled);
+    let state = Shared {
+        name,
+        settings,
+        ctx: None,
+        phase: Phase::Idle,
+        ready: None,
+        asked: false,
+        due: false,
+        running: false,
+        hidden: false,
+        restart: Restart::No,
+        unattended: None,
+    };
     if SHARED.set(Mutex::new(state)).is_err() {
         return;
     }
-    if let Err(e) = std::thread::Builder::new().name("updates".into()).spawn(move || run(name, feed, &settings)) {
-        log::warn!("updates: {e}");
+    if !automatic {
+        log::info!("updates: no checks but the ones asked for");
+        return;
+    }
+    if let Some(mut s) = shared() {
+        spawn(&mut s, true);
     }
 }
 
-/// Shows the notice of an update, when there is one; call every frame.
-pub fn ui(ctx: &egui::Context) {
-    let Some(mut s) = shared() else { return };
+/// Starts the thread that checks, where this build and run may; whether it runs.
+fn spawn(s: &mut Shared, automatic: bool) -> bool {
+    if s.running {
+        return true;
+    }
+    let off = DISABLED.load(Ordering::Relaxed) || std::env::var("FACTHORY_UPDATES").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
+    let (Some(feed), Some(settings), false) = (FEED, s.settings.clone(), off) else {
+        log::info!("updates: off in this build or run");
+        return false;
+    };
+    let name = s.name;
+    match std::thread::Builder::new().name("updates".into()).spawn(move || run(name, feed, &settings, automatic)) {
+        Ok(_) => s.running = true,
+        Err(e) => log::warn!("updates: {e}"),
+    }
+    s.running
+}
+
+/// Help ▸ Check for Updates: reads the feed now and shows how it goes.
+pub fn check_now() {
+    change(|s| {
+        s.asked = true;
+        s.hidden = false;
+        s.due = spawn(s, false);
+        if !s.due {
+            s.phase = Phase::Failed(Why::Off);
+        } else if !matches!(s.phase, Phase::Downloading { .. }) {
+            s.phase = Phase::Checking;
+        }
+    });
+    ASKED.notify_all();
+}
+
+/// Shows the notice of the update, when there is one, in the window being drawn; call it each
+/// frame for the window in use. `quitting`: the app is asking about unsaved documents or quits.
+/// True when the person chose "Restart to update": the app quits, asking about unsaved documents
+/// as it always does, and [`on_exit`] installs.
+pub fn notice(ctx: &egui::Context, german: bool, quitting: bool) -> bool {
+    let Some(mut s) = shared() else { return false };
     if s.ctx.is_none() {
         s.ctx = Some(ctx.clone());
     }
-    if s.hidden || s.phase == Phase::Idle {
-        return;
+    if !quitting {
+        // A restart that was cancelled at the question about unsaved documents is off.
+        s.restart = Restart::No;
     }
-    let name = s.name;
-    let mut action = None;
-    egui::Window::new("updates")
-        .id(egui::Id::unique("facthory-update"))
-        .title_bar(false)
-        .resizable(false)
-        .collapsible(false)
-        .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -48.0])
-        .show(ctx, |ui| {
-            ui.set_max_width(320.0);
-            match &s.phase {
-                Phase::Idle => {}
-                Phase::Ready { version, .. } => {
-                    ui.label(egui::RichText::new(format!("{name} {version} is ready")).strong());
-                    ui.label(format!("It installs when you quit {name}."));
-                    ui.horizontal(|ui| {
-                        if ui.button("Restart now").clicked() {
-                            action = Some(Action::Restart);
-                        }
-                        if ui.button("Later").clicked() {
-                            action = Some(Action::Hide);
-                        }
-                    });
-                }
-                Phase::Available { version, page, packaged } => {
-                    ui.label(egui::RichText::new(format!("{name} {version} is available")).strong());
-                    ui.label(if *packaged { "Your system's software updates install it." } else { "Download it from its release page." });
-                    ui.horizontal(|ui| {
-                        if ui.button(if *packaged { "What's new" } else { "Download" }).clicked() {
-                            action = Some(Action::Open(page.clone()));
-                        }
-                        if ui.button("Skip this version").clicked() {
-                            action = Some(Action::Skip(version.clone()));
-                        }
-                        if ui.button("Later").clicked() {
-                            action = Some(Action::Hide);
-                        }
-                    });
-                }
-            }
-        });
-    let Some(action) = action else { return };
-    s.hidden = true;
+    let Some(shows) = View::of(&s) else { return false };
+    let Some(action) = shows.draw(ctx, &Words::new(s.name, german)) else { return false };
     match action {
-        Action::Hide => {}
-        // The app's own close: it asks about unsaved documents, then quits, and `on_exit`
-        // installs.
-        Action::Restart => {
-            s.restart = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        Action::Hide => {
+            s.hidden = true;
+            s.asked = false;
         }
-        Action::Open(url) => open_link(&url),
-        Action::Skip(version) => Saved::update(&s.settings, |saved| saved.skip = Some(version)),
+        Action::Restart => {
+            s.restart = Restart::Yes;
+            return true;
+        }
+        Action::Open(url) => {
+            s.hidden = true;
+            open_link(&url);
+        }
+        Action::Skip(version) => {
+            s.hidden = true;
+            if let Some(settings) = &s.settings {
+                Saved::update(settings, |saved| saved.skip = Some(version));
+            }
+        }
+        Action::Again => {
+            drop(s);
+            check_now();
+        }
     }
+    false
 }
 
-enum Action {
-    Hide,
-    Restart,
-    Open(String),
-    Skip(String),
+/// Whether a ready update installs now because no window is open (macOS): the app then quits, and
+/// starts again without a window. Call it each frame of the app's logic; `no_window` says that no
+/// window, and so no document, is open.
+pub fn idle(ctx: &egui::Context, no_window: bool) -> bool {
+    let Some(mut s) = shared() else { return false };
+    if s.ctx.is_none() {
+        s.ctx = Some(ctx.clone());
+    }
+    if !no_window {
+        s.unattended = None;
+        return false;
+    }
+    let open_for = s.unattended.get_or_insert_with(Instant::now).elapsed();
+    let Some(ready) = &s.ready else { return false };
+    if let Some(wait) = UNATTENDED.checked_sub(open_for).filter(|w| !w.is_zero()) {
+        ctx.request_repaint_after(wait);
+        return false;
+    }
+    let (version, settings) = (ready.version.clone(), s.settings.clone());
+    if let Some(settings) = settings {
+        // One attempt a version: an install that does not take must not start the app over and over.
+        // It still installs when the app is quit.
+        if Saved::load(&settings).unattended.as_ref() == Some(&version) {
+            return false;
+        }
+        Saved::update(&settings, |saved| saved.unattended = Some(version));
+    }
+    s.restart = Restart::WithoutWindow;
+    true
+}
+
+/// Whether this process was started without a window, by the update [`idle`] installed.
+pub fn starts_without_window() -> bool {
+    cfg!(target_os = "macos") && std::env::args_os().skip(1).any(|a| a == WITHOUT_WINDOW)
 }
 
 /// Turns the updater off for the rest of this process: nothing is checked, offered or installed.
@@ -204,7 +334,7 @@ pub fn on_exit() {
         return;
     }
     let Some(mut s) = shared() else { return };
-    let Phase::Ready { version, install } = std::mem::replace(&mut s.phase, Phase::Idle) else { return };
+    let Some(Ready { version, install }) = s.ready.take() else { return };
     match finish(&install, s.restart) {
         Ok(()) => log::info!("updates: installing {} {version}", s.name),
         Err(e) => log::warn!("updates: {e}"),
@@ -212,9 +342,208 @@ pub fn on_exit() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The notice.
+
+/// What the notice shows.
+#[derive(Clone, Debug, PartialEq)]
+enum View {
+    Checking,
+    UpToDate,
+    Downloading(String),
+    Ready(String),
+    Available { version: String, page: String, packaged: bool },
+    Failed(Why),
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Hide,
+    Restart,
+    Open(String),
+    Skip(String),
+    Again,
+}
+
+impl View {
+    /// A check nobody asked for shows only what it found.
+    fn of(s: &Shared) -> Option<View> {
+        if s.hidden {
+            return None;
+        }
+        let ready = s.ready.as_ref().map(|r| View::Ready(r.version.clone()));
+        match &s.phase {
+            Phase::Checking if s.asked => Some(View::Checking),
+            Phase::Downloading { version } if s.asked => Some(View::Downloading(version.clone())),
+            Phase::Failed(why) if s.asked => Some(View::Failed(*why)),
+            Phase::UpToDate if s.asked && ready.is_none() => Some(View::UpToDate),
+            Phase::Available { version, page, packaged } => {
+                Some(View::Available { version: version.clone(), page: page.clone(), packaged: *packaged })
+            }
+            _ => ready,
+        }
+    }
+
+    /// The headline, the line under it, and the buttons.
+    fn content(self, w: &Words) -> (String, String, Vec<(&'static str, Action)>) {
+        let close = (w.close, Action::Hide);
+        match self {
+            View::Checking => (w.checking.into(), String::new(), vec![]),
+            View::UpToDate => (w.up_to_date(), w.newest(), vec![close]),
+            View::Downloading(version) => (w.downloading(&version), w.go_on.into(), vec![close]),
+            View::Ready(version) => (w.ready(&version), w.installs_at_quit(), vec![(w.restart, Action::Restart), (w.later, Action::Hide)]),
+            View::Available { version, page, packaged } => (
+                w.available(&version),
+                if packaged { w.by_the_system } else { w.by_hand }.into(),
+                vec![(if packaged { w.whats_new } else { w.download }, Action::Open(page)), (w.skip, Action::Skip(version)), (w.later, Action::Hide)],
+            ),
+            View::Failed(why) => {
+                let page = (w.releases, Action::Open(RELEASES.into()));
+                let buttons = if why == Why::Off { vec![page, close] } else { vec![(w.again, Action::Again), page, close] };
+                (w.failed.into(), w.why(why).into(), buttons)
+            }
+        }
+    }
+
+    fn draw(self, ctx: &egui::Context, words: &Words) -> Option<Action> {
+        let (title, text, buttons) = self.content(words);
+        let mut action = None;
+        egui::Window::new("updates")
+            .id(egui::Id::unique("facthory-update").with(ctx.viewport_id()))
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -48.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(340.0);
+                ui.label(egui::RichText::new(title).strong());
+                if !text.is_empty() {
+                    ui.label(text);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (label, does) in buttons {
+                        if ui.button(label).clicked() {
+                            action = Some(does);
+                        }
+                    }
+                });
+            });
+        action
+    }
+}
+
+/// The notice's words in one language.
+struct Words {
+    name: &'static str,
+    german: bool,
+    checking: &'static str,
+    go_on: &'static str,
+    by_the_system: &'static str,
+    by_hand: &'static str,
+    failed: &'static str,
+    restart: &'static str,
+    later: &'static str,
+    skip: &'static str,
+    download: &'static str,
+    whats_new: &'static str,
+    releases: &'static str,
+    again: &'static str,
+    close: &'static str,
+}
+
+impl Words {
+    fn new(name: &'static str, german: bool) -> Words {
+        if german {
+            Words {
+                name,
+                german,
+                checking: "Es wird nach Updates gesucht …",
+                go_on: "Sie können weiterarbeiten.",
+                by_the_system: "Die Softwareaktualisierung Ihres Systems installiert die neue Version.",
+                by_hand: "Laden Sie die neue Version von ihrer Seite herunter.",
+                failed: "Das Update hat nicht geklappt",
+                restart: "Neu starten und aktualisieren",
+                later: "Später",
+                skip: "Diese Version überspringen",
+                download: "Herunterladen",
+                whats_new: "Neuerungen",
+                releases: "Zur Downloadseite",
+                again: "Erneut versuchen",
+                close: "Schließen",
+            }
+        } else {
+            Words {
+                name,
+                german,
+                checking: "Checking for updates…",
+                go_on: "You can go on working.",
+                by_the_system: "Your system's software updates install it.",
+                by_hand: "Download it from its release page.",
+                failed: "The update did not work",
+                restart: "Restart to update",
+                later: "Later",
+                skip: "Skip this version",
+                download: "Download",
+                whats_new: "What's new",
+                releases: "Open the download page",
+                again: "Try again",
+                close: "Close",
+            }
+        }
+    }
+
+    fn up_to_date(&self) -> String {
+        let name = self.name;
+        if self.german { format!("{name} ist auf dem neuesten Stand") } else { format!("{name} is up to date") }
+    }
+
+    fn newest(&self) -> String {
+        if self.german { format!("{VERSION} ist die neueste Version.") } else { format!("{VERSION} is the newest version.") }
+    }
+
+    fn downloading(&self, version: &str) -> String {
+        let name = self.name;
+        if self.german { format!("{name} {version} wird heruntergeladen …") } else { format!("Downloading {name} {version}…") }
+    }
+
+    fn ready(&self, version: &str) -> String {
+        let name = self.name;
+        if self.german { format!("{name} {version} ist bereit") } else { format!("{name} {version} is ready") }
+    }
+
+    fn installs_at_quit(&self) -> String {
+        let name = self.name;
+        if self.german {
+            format!("Die neue Version wird installiert, wenn Sie {name} beenden.")
+        } else {
+            format!("It installs when you quit {name}.")
+        }
+    }
+
+    fn available(&self, version: &str) -> String {
+        let name = self.name;
+        if self.german { format!("{name} {version} ist verfügbar") } else { format!("{name} {version} is available") }
+    }
+
+    fn why(&self, why: Why) -> &'static str {
+        match (why, self.german) {
+            (Why::Off, false) => "This copy does not update itself.",
+            (Why::Off, true) => "Diese Kopie aktualisiert sich nicht selbst.",
+            (Why::Connection, false) => "The update server could not be reached, or the connection broke off. Check your internet connection.",
+            (Why::Connection, true) => "Der Updateserver war nicht erreichbar, oder die Verbindung brach ab. Prüfen Sie Ihre Internetverbindung.",
+            (Why::Feed, false) => "The update server gave an answer that could not be read.",
+            (Why::Feed, true) => "Die Antwort des Updateservers war nicht lesbar.",
+            (Why::Damaged, false) => "The downloaded file is not the one that was released, so it was not installed.",
+            (Why::Damaged, true) => "Die geladene Datei ist nicht die veröffentlichte und wurde deshalb nicht installiert.",
+            (Why::Disk, false) => "The new version could not be saved. Check the free space on your disk.",
+            (Why::Disk, true) => "Die neue Version konnte nicht gespeichert werden. Prüfen Sie den freien Speicherplatz.",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The check, on its own thread.
 
-fn run(name: &str, feed: &str, settings: &Path) {
+fn run(name: &str, feed: &str, settings: &Path, automatic: bool) {
     let downloads = settings.join("updates");
     // What an earlier run downloaded or staged: installed by now, or abandoned.
     let _ = std::fs::remove_dir_all(&downloads);
@@ -223,62 +552,132 @@ fn run(name: &str, feed: &str, settings: &Path) {
         Some(Method::AppImage(target)) => remove_any(&staged_beside(&target)),
         _ => {}
     }
-    // This run's own next read: a day after its last, even where `update.json` can't be written.
-    let mut next: u64 = 0;
+    let mut last: Option<Checked> = None;
     loop {
-        let at = now();
-        let wait = Saved::load(settings).wait(at).max(next.saturating_sub(at));
-        if wait > 0 {
-            std::thread::sleep(Duration::from_secs(wait));
-            continue;
-        }
-        let checked = check(name, feed, settings, &downloads);
-        next = now().saturating_add(INTERVAL);
-        Saved::update(settings, |saved| saved.last_check = now());
-        match checked {
-            Ok(Phase::Idle) => {}
-            Ok(phase) => {
-                let ready = matches!(phase, Phase::Ready { .. });
-                if let Some(mut s) = shared() {
-                    s.phase = phase;
-                    s.hidden = false;
-                    if let Some(ctx) = &s.ctx {
-                        ctx.request_repaint();
-                    }
-                }
-                if ready {
-                    return;
-                }
-            }
-            Err(e) => log::warn!("updates: {e}"),
+        let asked = wait_for_check(automatic, last);
+        let checked = check(name, feed, settings, &downloads, asked);
+        last = Some(Checked { at: now(), failed: checked.is_err() });
+        if let Err(e) = checked {
+            log::warn!("updates: {}", e.detail);
+            change(|s| s.phase = Phase::Failed(e.why));
         }
     }
 }
 
-fn check(name: &str, feed_url: &str, settings: &Path, downloads: &Path) -> Result<Phase, String> {
-    let bytes = fetch(feed_url, FEED_MAX, None, "=https")?;
-    let feed = Feed::parse(&bytes, feed_url, platform())?;
-    if !newer(&feed.version, VERSION) || Saved::load(settings).skip.as_deref() == Some(feed.version.as_str()) {
-        return Ok(Phase::Idle);
+/// The last read of the feed.
+#[derive(Clone, Copy)]
+struct Checked {
+    at: u64,
+    failed: bool,
+}
+
+/// Whether the next read is due: at start, then a day after the last one, an hour after one that
+/// failed. A clock set back reads again rather than wait until it catches up.
+fn due(last: Option<Checked>, now: u64) -> bool {
+    last.is_none_or(|l| now < l.at || now - l.at >= if l.failed { RETRY } else { INTERVAL })
+}
+
+/// Waits until a check is due or asked for; true for one that was asked for.
+fn wait_for_check(automatic: bool, last: Option<Checked>) -> bool {
+    let Some(mut s) = shared() else { return false };
+    loop {
+        if std::mem::take(&mut s.due) {
+            return true;
+        }
+        if automatic && due(last, now()) {
+            return false;
+        }
+        s = ASKED.wait_timeout(s, TICK).unwrap_or_else(PoisonError::into_inner).0;
     }
+}
+
+/// What a check does about the version the feed names.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Nothing newer for this copy; a version that is ready stays so.
+    Nothing,
+    /// Nothing newer, and the version that is ready was halted.
+    Withdraw,
+    Download,
+}
+
+/// What this copy knows as it decides.
+struct Copy<'a> {
+    current: &'a str,
+    ready: Option<&'a str>,
+    skip: Option<&'a str>,
+    bucket: u8,
+    /// The person asked for the check.
+    asked: bool,
+}
+
+fn decide(offered: &str, share: u8, copy: &Copy<'_>) -> Step {
+    let halted = share == 0;
+    if let Some(ready) = copy.ready
+        && (newer(ready, offered) || (halted && ready == offered))
+    {
+        // The feed is an earlier release's again, or offers this one to nobody.
+        return Step::Withdraw;
+    }
+    let reaches = !halted && (copy.asked || (copy.bucket < share && copy.skip != Some(offered)));
+    if newer(offered, copy.current) && copy.ready != Some(offered) && reaches { Step::Download } else { Step::Nothing }
+}
+
+fn check(name: &str, feed_url: &str, settings: &Path, downloads: &Path, asked: bool) -> Result<(), Failure> {
+    let bytes = fetch(feed_url, FEED_MAX, None, "=https").map_err(|detail| Failure { why: Why::Connection, detail })?;
+    let feed = Feed::parse(&bytes, feed_url, platform()).map_err(|detail| Failure { why: Why::Feed, detail })?;
     let share = feed.rollout.share(now());
-    if Saved::bucket(settings) >= share {
-        log::info!("updates: {name} {} is rolling out to {share}% of copies, not this one yet", feed.version);
-        return Ok(Phase::Idle);
+    let saved = Saved::load(settings);
+    let ready = shared().and_then(|s| s.ready.as_ref().map(|r| r.version.clone()));
+    let copy = Copy { current: VERSION, ready: ready.as_deref(), skip: saved.skip.as_deref(), bucket: Saved::bucket(settings), asked };
+    match decide(&feed.version, share, &copy) {
+        Step::Nothing => change(|s| s.phase = Phase::UpToDate),
+        Step::Withdraw => {
+            log::info!("updates: {name} {} was withdrawn", ready.unwrap_or_default());
+            change(|s| {
+                s.ready = None;
+                s.phase = Phase::UpToDate;
+            });
+        }
+        Step::Download => return take(name, feed, downloads),
     }
-    log::info!("updates: {name} {} is available", feed.version);
-    let available = Phase::Available { version: feed.version.clone(), page: feed.page.clone(), packaged: packaged() };
-    let (Some(asset), Some(method)) = (feed.asset, Method::for_this_copy(name)) else { return Ok(available) };
-    std::fs::create_dir_all(downloads).map_err(|e| format!("{}: {e}", downloads.display()))?;
+    Ok(())
+}
+
+/// Downloads the version `feed` names and readies it, or says that it exists where this copy can't
+/// install it.
+fn take(name: &str, feed: Feed, downloads: &Path) -> Result<(), Failure> {
+    let version = feed.version;
+    log::info!("updates: {name} {version} is available");
+    let available = Phase::Available { version: version.clone(), page: feed.page, packaged: packaged() };
+    let (Some(asset), Some(method)) = (feed.asset, Method::for_this_copy(name)) else {
+        change(|s| {
+            s.phase = available;
+            s.hidden = false;
+        });
+        return Ok(());
+    };
+    change(|s| s.phase = Phase::Downloading { version: version.clone() });
+    std::fs::create_dir_all(downloads).map_err(|e| Failure { why: Why::Disk, detail: format!("{}: {e}", downloads.display()) })?;
     let file = downloads.join(&asset.name);
     download(&asset, &file, "=https")?;
-    match method.prepare(&file, downloads) {
-        Ok(install) => Ok(Phase::Ready { version: feed.version, install }),
-        Err(e) => {
-            log::warn!("updates: {name} {} can't install itself here: {e}", feed.version);
-            Ok(available)
+    // The file about to be staged takes the place of an earlier version's.
+    change(|s| s.ready = None);
+    let prepared = method.prepare(&file, downloads);
+    change(|s| {
+        s.hidden = false;
+        match prepared {
+            Ok(install) => {
+                s.ready = Some(Ready { version, install });
+                s.phase = Phase::Idle;
+            }
+            Err(e) => {
+                log::warn!("updates: {name} {version} can't install itself here: {e}");
+                s.phase = available;
+            }
         }
-    }
+    });
+    Ok(())
 }
 
 /// A copy the system's package manager installed (.deb, .rpm, from our repositories): it updates
@@ -316,7 +715,10 @@ struct Feed {
 enum Rollout {
     Fixed(u8),
     /// `(hours since publishing, share)`, hours rising: the last step reached gives the share.
-    Steps { published: u64, steps: Vec<(u64, u8)> },
+    Steps {
+        published: u64,
+        steps: Vec<(u64, u8)>,
+    },
 }
 
 impl Rollout {
@@ -457,12 +859,12 @@ fn newer(candidate: &str, current: &str) -> bool {
 #[derive(Debug, PartialEq)]
 struct Saved {
     enabled: bool,
-    /// Seconds since 1970 of the last read of the feed.
-    last_check: u64,
     /// The version the user chose to skip.
     skip: Option<String>,
     /// This copy's place in a staged rollout, 0 to 99, drawn once and kept.
     bucket: Option<u8>,
+    /// The version that was last installed by itself while no window was open.
+    unattended: Option<String>,
 }
 
 impl Saved {
@@ -474,9 +876,9 @@ impl Saved {
         let v: serde_json::Value = std::fs::read(Self::path(settings)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Saved {
             enabled: v.get("enabled").and_then(|e| e.as_bool()).unwrap_or(true),
-            last_check: v.get("last_check").and_then(|t| t.as_u64()).unwrap_or(0),
             skip: v.get("skip").and_then(|s| s.as_str()).map(str::to_owned),
             bucket: v.get("bucket").and_then(|b| b.as_u64()).filter(|&b| b < 100).and_then(|b| u8::try_from(b).ok()),
+            unattended: v.get("unattended").and_then(|s| s.as_str()).map(str::to_owned),
         }
     }
 
@@ -506,7 +908,7 @@ impl Saved {
     fn update(settings: &Path, change: impl FnOnce(&mut Saved)) {
         let mut saved = Saved::load(settings);
         change(&mut saved);
-        let json = serde_json::json!({"enabled": saved.enabled, "last_check": saved.last_check, "skip": saved.skip, "bucket": saved.bucket});
+        let json = serde_json::json!({"enabled": saved.enabled, "skip": saved.skip, "bucket": saved.bucket, "unattended": saved.unattended});
         let path = Self::path(settings);
         let tmp = settings.join(format!(".update.json.{}.tmp", std::process::id()));
         let written =
@@ -515,11 +917,6 @@ impl Saved {
             let _ = std::fs::remove_file(&tmp);
             log::warn!("updates: {}: {e}", path.display());
         }
-    }
-
-    /// Seconds until the next check is due; a clock set back waits at most one interval.
-    fn wait(&self, now: u64) -> u64 {
-        self.last_check.saturating_add(INTERVAL).saturating_sub(now).min(INTERVAL)
     }
 }
 
@@ -555,17 +952,19 @@ fn fetch(url: &str, max: u64, to: Option<&Path>, proto: &str) -> Result<Vec<u8>,
 }
 
 /// Downloads the asset to `file`, which holds it only once its size and SHA-256 match the feed.
-fn download(asset: &Asset, file: &Path, proto: &str) -> Result<(), String> {
+fn download(asset: &Asset, file: &Path, proto: &str) -> Result<(), Failure> {
     let part = file.with_file_name(format!("{}.part", asset.name));
     let _ = std::fs::remove_file(&part);
-    fetch(&asset.url, asset.size, Some(&part), proto)?;
-    let checked = sha256_file(&part).and_then(|(size, sum)| {
+    let disk = |detail| Failure { why: Why::Disk, detail };
+    let damaged = |detail| Failure { why: Why::Damaged, detail };
+    fetch(&asset.url, asset.size, Some(&part), proto).map_err(|detail| Failure { why: Why::Connection, detail })?;
+    let checked = sha256_file(&part).map_err(disk).and_then(|(size, sum)| {
         if size != asset.size {
-            Err(format!("{}: {size} bytes, the feed says {}", asset.name, asset.size))
+            Err(damaged(format!("{}: {size} bytes, the feed says {}", asset.name, asset.size)))
         } else if sum != asset.sha256 {
-            Err(format!("{}: SHA-256 {sum}, the feed says {}", asset.name, asset.sha256))
+            Err(damaged(format!("{}: SHA-256 {sum}, the feed says {}", asset.name, asset.sha256)))
         } else {
-            std::fs::rename(&part, file).map_err(|e| format!("{}: {e}", file.display()))
+            std::fs::rename(&part, file).map_err(|e| disk(format!("{}: {e}", file.display())))
         }
     });
     if checked.is_err() {
@@ -693,7 +1092,8 @@ impl Method {
                     .into_iter()
                     .find(|(hive, _)| recorded_install_dir(hive, name).is_some_and(|dir| exe.starts_with(dir)))
                     .map(|(_, machine)| machine);
-                let program_files: Vec<PathBuf> = ["ProgramFiles", "ProgramW6432"].into_iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
+                let program_files: Vec<PathBuf> =
+                    ["ProgramFiles", "ProgramW6432"].into_iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
                 let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
                 recorded.or_else(|| msi_scope(&exe, &program_files, local.as_deref())).map(|machine| Method::Msi { exe, machine })
             }
@@ -836,29 +1236,46 @@ if ($new.SignerCertificate.Subject -ne $ours.SignerCertificate.Subject) { [Conso
     output(&mut cmd).map(|_| ())
 }
 
-/// Starts the install, which waits for this process to end, and reopens the app if `restart`.
-fn finish(install: &Install, restart: bool) -> Result<(), String> {
-    let restart = if restart { "1" } else { "0" };
-    let pid = std::process::id().to_string();
+/// Puts the new app bundle in the old one's place once the app has ended, and opens it if asked.
+/// The old bundle moves aside and comes back if the new one can't take its place; an app that
+/// restarts opens again either way.
+const SWAP_BUNDLE: &str = r#"while kill -0 "$FACTHORY_PID" 2>/dev/null; do sleep 0.2; done
+rm -rf "$FACTHORY_OLD"
+if mv "$FACTHORY_BUNDLE" "$FACTHORY_OLD"; then
+  if mv "$FACTHORY_STAGED" "$FACTHORY_BUNDLE"; then rm -rf "$FACTHORY_OLD"; else mv "$FACTHORY_OLD" "$FACTHORY_BUNDLE"; fi
+fi
+case "$FACTHORY_RESTART" in
+  window) "$FACTHORY_OPEN" "$FACTHORY_BUNDLE" ;;
+  no-window) "$FACTHORY_OPEN" -g "$FACTHORY_BUNDLE" --args "$FACTHORY_WITHOUT_WINDOW" ;;
+esac"#;
+
+/// The process that runs [`SWAP_BUNDLE`]; `open` is the system's `open`.
+fn swap_bundle(staged: &Path, bundle: &Path, restart: Restart, pid: u32, open: &str) -> Command {
+    let old = bundle.with_file_name(format!(".{}.old", bundle.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", SWAP_BUNDLE])
+        .env("FACTHORY_PID", pid.to_string())
+        .env("FACTHORY_BUNDLE", bundle)
+        .env("FACTHORY_STAGED", staged)
+        .env("FACTHORY_OLD", old)
+        .env("FACTHORY_OPEN", open)
+        .env("FACTHORY_WITHOUT_WINDOW", WITHOUT_WINDOW)
+        .env(
+            "FACTHORY_RESTART",
+            match restart {
+                Restart::No => "no",
+                Restart::Yes => "window",
+                Restart::WithoutWindow => "no-window",
+            },
+        );
+    cmd
+}
+
+/// Starts the install, which waits for this process to end, and reopens the app as `restart` says.
+fn finish(install: &Install, restart: Restart) -> Result<(), String> {
+    let pid = std::process::id();
     match install {
-        Install::Bundle { staged, bundle } => {
-            // The old bundle moves aside, the new one into its place, and back on a failure.
-            const SCRIPT: &str = r#"while kill -0 "$FACTHORY_PID" 2>/dev/null; do sleep 0.2; done
-rm -rf "$FACTHORY_OLD"
-mv "$FACTHORY_BUNDLE" "$FACTHORY_OLD" || exit 1
-if ! mv "$FACTHORY_STAGED" "$FACTHORY_BUNDLE"; then mv "$FACTHORY_OLD" "$FACTHORY_BUNDLE"; exit 1; fi
-rm -rf "$FACTHORY_OLD"
-if [ "$FACTHORY_RESTART" = 1 ]; then /usr/bin/open "$FACTHORY_BUNDLE"; fi"#;
-            let old = bundle.with_file_name(format!(".{}.old", bundle.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", SCRIPT])
-                .env("FACTHORY_PID", &pid)
-                .env("FACTHORY_BUNDLE", bundle)
-                .env("FACTHORY_STAGED", staged)
-                .env("FACTHORY_OLD", old)
-                .env("FACTHORY_RESTART", restart);
-            detach(&mut cmd)
-        }
+        Install::Bundle { staged, bundle } => detach(&mut swap_bundle(staged, bundle, restart, pid, "/usr/bin/open")),
         Install::Msi { msi, exe, machine } => {
             // msiexec upgrades in place and keeps the app's files until this process has ended. A
             // copy installed for everyone asks for an administrator and needs ALLUSERS=1, without
@@ -873,19 +1290,19 @@ if ($env:FACTHORY_RESTART -eq '1' -and ($p.ExitCode -eq 0 -or $p.ExitCode -eq 30
             let mut cmd = Command::new(windows_tool(r"WindowsPowerShell\v1.0\powershell.exe"));
             cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand"])
                 .arg(encoded_command(SCRIPT))
-                .env("FACTHORY_PID", &pid)
+                .env("FACTHORY_PID", pid.to_string())
                 .env("FACTHORY_MSI", msi)
                 .env("FACTHORY_MSIEXEC", windows_tool("msiexec.exe"))
                 .env("FACTHORY_EXE", exe)
                 .env("FACTHORY_ALLUSERS", if *machine { "1" } else { "0" })
-                .env("FACTHORY_RESTART", restart);
+                .env("FACTHORY_RESTART", if restart == Restart::No { "0" } else { "1" });
             detach(&mut cmd)
         }
         Install::AppImage { staged, target } => {
             // The running AppImage stays mounted from the file it opened, so the new one can take
             // its name now.
             std::fs::rename(staged, target).map_err(|e| format!("{}: {e}", target.display()))?;
-            if restart == "1" {
+            if restart != Restart::No {
                 detach(&mut Command::new(target))?;
             }
             Ok(())
@@ -1079,22 +1496,184 @@ mod tests {
     }
 
     #[test]
-    fn saved_state_round_trips_and_spaces_the_checks() {
+    fn saved_state_round_trips() {
         let dir = temp("saved");
-        assert_eq!(Saved::load(&dir), Saved { enabled: true, last_check: 0, skip: None, bucket: None });
-        Saved::update(&dir, |s| s.last_check = 1_000_000);
+        let fresh = Saved { enabled: true, skip: None, bucket: None, unattended: None };
+        assert_eq!(Saved::load(&dir), fresh);
+        Saved::update(&dir, |s| s.unattended = Some("0.10.0".into()));
         Saved::update(&dir, |s| s.skip = Some("0.11.0".into()));
-        let saved = Saved::load(&dir);
-        assert_eq!(saved, Saved { enabled: true, last_check: 1_000_000, skip: Some("0.11.0".into()), bucket: None });
-        assert_eq!(saved.wait(1_000_000), INTERVAL);
-        assert_eq!(saved.wait(1_000_000 + INTERVAL - 5), 5);
-        assert_eq!(saved.wait(1_000_000 + 2 * INTERVAL), 0);
-        // A clock set back waits one interval, not until it catches up.
-        assert_eq!(saved.wait(10), INTERVAL);
+        assert_eq!(Saved::load(&dir), Saved { enabled: true, skip: Some("0.11.0".into()), bucket: None, unattended: Some("0.10.0".into()) });
         std::fs::write(dir.join("update.json"), r#"{"enabled": false}"#).unwrap();
         assert!(!Saved::load(&dir).enabled);
+        // The file of an earlier version, which spaced its checks by it.
+        std::fs::write(dir.join("update.json"), r#"{"enabled": true, "last_check": 1766400000, "skip": null, "bucket": 7}"#).unwrap();
+        assert_eq!(Saved::load(&dir), Saved { bucket: Some(7), ..fresh });
         std::fs::write(dir.join("update.json"), "garbage").unwrap();
-        assert_eq!(Saved::load(&dir), Saved { enabled: true, last_check: 0, skip: None, bucket: None });
+        assert_eq!(Saved::load(&dir), Saved { enabled: true, skip: None, bucket: None, unattended: None });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_feed_is_read_at_start_once_a_day_and_soon_after_a_failure() {
+        const AT: u64 = 1_800_000_000;
+        assert!(due(None, AT), "at start, however short ago the last run read it");
+        let last = |failed| Some(Checked { at: AT, failed });
+        assert!(!due(last(false), AT + INTERVAL - 1));
+        assert!(due(last(false), AT + INTERVAL));
+        assert!(!due(last(true), AT + RETRY - 1));
+        assert!(due(last(true), AT + RETRY), "a start without a network does not wait a day");
+        assert!(due(last(false), AT - 10), "a clock set back");
+    }
+
+    #[test]
+    fn a_release_reaches_the_copies_its_share_says_and_anyone_who_asks() {
+        let copy = Copy { current: "0.20.0", ready: None, skip: None, bucket: 40, asked: false };
+        assert_eq!(decide("0.21.0", 100, &copy), Step::Download);
+        assert_eq!(decide("0.20.0", 100, &copy), Step::Nothing);
+        assert_eq!(decide("0.19.0", 100, &copy), Step::Nothing);
+        assert_eq!(decide("0.21.0", 41, &copy), Step::Download);
+        assert_eq!(decide("0.21.0", 40, &copy), Step::Nothing, "a step this copy is not in");
+        assert_eq!(decide("0.21.0", 100, &Copy { skip: Some("0.21.0"), ..copy }), Step::Nothing);
+        assert_eq!(decide("0.22.0", 100, &Copy { skip: Some("0.21.0"), ..copy }), Step::Download);
+
+        let asked = Copy { asked: true, ..copy };
+        assert_eq!(decide("0.21.0", 1, &asked), Step::Download, "whatever the steps say");
+        assert_eq!(decide("0.21.0", 100, &Copy { skip: Some("0.21.0"), ..asked }), Step::Download, "and a version skipped before");
+        assert_eq!(decide("0.20.0", 100, &asked), Step::Nothing);
+        assert_eq!(decide("0.21.0", 0, &asked), Step::Nothing, "a halted release reaches nobody");
+    }
+
+    #[test]
+    fn a_ready_version_stays_until_it_is_halted_or_a_newer_one_comes() {
+        for asked in [false, true] {
+            let copy = Copy { current: "0.19.0", ready: Some("0.21.0"), skip: None, bucket: 40, asked };
+            assert_eq!(decide("0.21.0", 100, &copy), Step::Nothing);
+            assert_eq!(decide("0.21.0", 10, &copy), Step::Nothing, "the person asked for it before its step");
+            assert_eq!(decide("0.22.0", 100, &copy), Step::Download);
+            // A halt makes the release before it the latest again, or its own feed offer it to nobody.
+            assert_eq!(decide("0.20.0", 100, &copy), Step::Withdraw);
+            assert_eq!(decide("0.21.0", 0, &copy), Step::Withdraw);
+        }
+    }
+
+    fn state(phase: Phase, ready: Option<&str>, asked: bool) -> Shared {
+        let install = Install::AppImage { staged: "/a/.x.update".into(), target: "/a/x".into() };
+        Shared {
+            name: "Facthory Page",
+            settings: None,
+            ctx: None,
+            phase,
+            ready: ready.map(|v| Ready { version: v.into(), install }),
+            asked,
+            due: false,
+            running: true,
+            hidden: false,
+            restart: Restart::No,
+            unattended: None,
+        }
+    }
+
+    #[test]
+    fn a_check_nobody_asked_for_shows_only_what_it_found() {
+        let shows = |phase: Phase, ready, asked| View::of(&state(phase, ready, asked));
+        let downloading = || Phase::Downloading { version: "0.99.0".into() };
+        for quiet in [Phase::Idle, Phase::Checking, Phase::UpToDate, downloading(), Phase::Failed(Why::Connection)] {
+            assert_eq!(shows(quiet.clone(), None, false), None, "{quiet:?}");
+            assert_eq!(shows(quiet.clone(), Some("0.98.0"), false), Some(View::Ready("0.98.0".into())), "{quiet:?}");
+        }
+        assert_eq!(shows(Phase::Checking, None, true), Some(View::Checking));
+        assert_eq!(shows(Phase::UpToDate, None, true), Some(View::UpToDate));
+        assert_eq!(shows(Phase::UpToDate, Some("0.98.0"), true), Some(View::Ready("0.98.0".into())));
+        assert_eq!(shows(downloading(), None, true), Some(View::Downloading("0.99.0".into())));
+        assert_eq!(shows(Phase::Failed(Why::Damaged), None, true), Some(View::Failed(Why::Damaged)));
+        let mut hidden = state(Phase::Idle, Some("0.98.0"), true);
+        hidden.hidden = true;
+        assert_eq!(View::of(&hidden), None);
+    }
+
+    /// The text a view puts on screen, and the size it takes.
+    fn drawn(view: &View, german: bool) -> Vec<String> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let input =
+            || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))), ..Default::default() };
+        let words = Words::new("Facthory Page", german);
+        let mut out = Vec::new();
+        // The first pass sizes the window, the second shows it.
+        for _ in 0..2 {
+            let mut full = ctx.run_ui(input(), |ui| assert_eq!(view.clone().draw(ui.ctx(), &words), None));
+            out.clear();
+            full.shapes.iter().for_each(|s| texts(&s.shape, &mut out));
+            full.textures_delta.clear(); // not painted
+        }
+        out
+    }
+
+    #[test]
+    fn the_notice_says_each_state_in_english_and_german() {
+        let available = |packaged| View::Available { version: "0.99.0".into(), page: "https://example.com/".into(), packaged };
+        for (view, english, german) in [
+            (View::Checking, "Checking for updates…", "Es wird nach Updates gesucht …"),
+            (View::UpToDate, "Facthory Page is up to date", "Facthory Page ist auf dem neuesten Stand"),
+            (View::Downloading("0.99.0".into()), "Downloading Facthory Page 0.99.0…", "Facthory Page 0.99.0 wird heruntergeladen …"),
+            (View::Ready("0.99.0".into()), "Restart to update", "Neu starten und aktualisieren"),
+            (available(false), "Download", "Herunterladen"),
+            (available(true), "Your system's software updates install it.", "Die Softwareaktualisierung Ihres Systems installiert die neue Version."),
+            (View::Failed(Why::Damaged), "The update did not work", "Das Update hat nicht geklappt"),
+        ] {
+            let (en, de) = (drawn(&view, false), drawn(&view, true));
+            assert!(en.iter().any(|t| t == english), "{view:?}: {en:?}");
+            assert!(de.iter().any(|t| t == german), "{view:?}: {de:?}");
+            // Nothing but the app's name and a version reads the same in both.
+            assert!(en.iter().all(|t| !de.contains(t)), "{view:?}: {en:?} {de:?}");
+        }
+        for why in [Why::Off, Why::Connection, Why::Feed, Why::Damaged, Why::Disk] {
+            assert_ne!(Words::new("", false).why(why), Words::new("", true).why(why));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_new_bundle_takes_the_old_ones_place_and_the_app_opens_as_it_was() {
+        let dir = temp("bundle");
+        // Stands in for the system's `open`: writes down what it was asked.
+        let (open, opened) = (dir.join("open"), dir.join("opened"));
+        std::fs::write(&open, format!("#!/bin/sh\nprintf '%s|' \"$@\" > '{}'\n", opened.display())).unwrap();
+        make_executable(&open).unwrap();
+        let bundle = dir.join("Facthory Page.app");
+        let staged = staged_beside(&bundle);
+        // A process that has ended, which the install need not wait for.
+        let mut ended = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = ended.id();
+        ended.wait().unwrap();
+        let app = bundle.display().to_string();
+        for (restart, asks) in [
+            (Restart::No, None),
+            (Restart::Yes, Some(format!("{app}|"))),
+            (Restart::WithoutWindow, Some(format!("-g|{app}|--args|--without-window|"))),
+        ] {
+            let _ = std::fs::remove_dir_all(&bundle);
+            let _ = std::fs::remove_file(&opened);
+            for (at, what) in [(&bundle, "old"), (&staged, "new")] {
+                std::fs::create_dir_all(at).unwrap();
+                std::fs::write(at.join("version"), what).unwrap();
+            }
+            output(&mut swap_bundle(&staged, &bundle, restart, pid, &open.to_string_lossy())).unwrap();
+            assert_eq!(std::fs::read_to_string(bundle.join("version")).unwrap(), "new", "{restart:?}");
+            assert!(!staged.exists());
+            assert_eq!(std::fs::read_to_string(&opened).ok(), asks, "{restart:?}");
+        }
+        // Without the new bundle the old one stays, and an app that restarts still opens.
+        let _ = std::fs::remove_file(&opened);
+        output(&mut swap_bundle(&staged, &bundle, Restart::WithoutWindow, pid, &open.to_string_lossy())).unwrap();
+        assert_eq!(std::fs::read_to_string(bundle.join("version")).unwrap(), "new");
+        assert!(opened.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1111,7 +1690,9 @@ mod tests {
         let staged = serde_json::json!([[0, 10], [24, 25], [48, 50], [72, 100]]);
         // A feed from before staged releases offers the update to every copy.
         assert_eq!(Feed::parse(&feed("a", "b"), FEED_URL, None).unwrap().rollout.share(PUBLISHED), 100);
-        // The release workflow's schedule, by the release's age.
+        // Every copy at once, as the release workflow writes it.
+        assert_eq!(with(serde_json::json!([[0, 100]]), serde_json::json!(PUBLISHED)).share(PUBLISHED), 100);
+        // A schedule in steps, by the release's age.
         let r = with(staged.clone(), serde_json::json!(PUBLISHED));
         for (age, share) in [(0, 10), (23 * HOUR, 10), (24 * HOUR, 25), (50 * HOUR, 50), (72 * HOUR, 100), (900 * HOUR, 100)] {
             assert_eq!(r.share(PUBLISHED + age), share, "{age}");
@@ -1147,7 +1728,7 @@ mod tests {
         let first = Saved::bucket(&dir);
         assert!(first < 100);
         assert_eq!(Saved::load(&dir).bucket, Some(first));
-        Saved::update(&dir, |s| s.last_check = 5);
+        Saved::update(&dir, |s| s.skip = Some("0.11.0".into()));
         assert_eq!(Saved::bucket(&dir), first);
         // A bucket out of range is drawn again, never trusted.
         std::fs::write(dir.join("update.json"), r#"{"bucket": 250}"#).unwrap();
@@ -1176,7 +1757,8 @@ mod tests {
 
         let _ = std::fs::remove_file(&file);
         let wrong = Asset { sha256: SUM.into(), ..asset };
-        assert!(download(&wrong, &file, "=file").unwrap_err().contains("SHA-256"));
+        let refused = download(&wrong, &file, "=file").unwrap_err();
+        assert!(refused.why == Why::Damaged && refused.detail.contains("SHA-256"));
         assert!(!file.exists() && !dir.join("new.bin.part").exists());
         let short = Asset { size: size + 1, sha256, ..wrong };
         assert!(download(&short, &file, "=file").is_err());
@@ -1263,7 +1845,7 @@ mod tests {
         assert_eq!(install, Install::AppImage { staged: staged.clone(), target: target.clone() });
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o755);
-        finish(&install, false).unwrap();
+        finish(&install, Restart::No).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(!staged.exists());
         let _ = std::fs::remove_dir_all(dir);

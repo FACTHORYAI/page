@@ -111,7 +111,7 @@ Verified on clean machines, per app (Page, Grid, Deck):
 - [ ] **Owner**: the first release of each app is dispatched by hand once the signing secrets are
   in: a rehearsal first (`gh workflow run facthory-release.yml -R FACTHORYAI/<app> --ref main -f
   sign=true`, which publishes nothing), then `-f publish=true` (built, signed, install-checked on
-  each system, published at a 10% rollout). Merging releases nothing: setting the repository
+  each system, published to every copy). Merging releases nothing: setting the repository
   variable `RELEASE_ON_MERGE=true` later (`gh variable set RELEASE_ON_MERGE --repo
   FACTHORYAI/<app> --body true`) makes every upstream release the sync merges publish by itself.
   **Claude** checks it after.

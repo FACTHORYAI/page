@@ -20,9 +20,12 @@ newest published, non-draft, non-prerelease release:
 
 published is when the feed was written, in seconds since 1970. With FACTHORY_ROLLOUT=staged in the
 environment (the release workflow), rollout is the schedule STAGED: [hours since published, share
-of copies in percent], which the apps read (facthory/update/facthory_update.rs), so a published
-release, whose files can't change, still reaches 10% of copies first, then 25%, 50% and all of
-them a day apart. Without it there is no rollout, and every copy is offered the update.
+of copies in percent], which the apps read (facthory/update/facthory_update.rs). It has one step
+today, every copy at once: with few copies, steps only keep a fix from the people who need it. Once
+there are many, a schedule such as [[0, 10], [24, 25], [48, 50], [72, 100]] makes a published
+release, whose files can't change, reach 10% of them first; the apps already follow one. Halting a
+release (facthory-rollout.yml) does not depend on the steps. Without the variable there is no
+rollout, and every copy is offered the update.
 
 with one asset per platform an app can update itself on: macos-universal (DMG),
 windows-x64 and windows-arm64 (MSI), linux-x86_64 and linux-aarch64 (AppImage). The Microsoft
@@ -46,8 +49,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # Files a release carries, by suffix; anything else in the artifacts is left out.
 SHIPPED = (".dmg", ".msi", ".zip", ".AppImage", ".zsync", ".deb", ".rpm", ".tar.gz", ".flatpak")
-# The staged rollout: [hours since publishing, percentage of copies offered the update].
-STAGED = [[0, 10], [24, 25], [48, 50], [72, 100]]
+# The rollout: [hours since publishing, percentage of copies offered the update]. All at once.
+STAGED = [[0, 100]]
 PLATFORMS = [
     ("macos-universal", re.compile(r"-macos-universal\.dmg$")),
     ("windows-x64", re.compile(r"-windows-x64\.msi$")),

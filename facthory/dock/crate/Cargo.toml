@@ -1,0 +1,29 @@
+[package]
+name = "facthory-dock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Facthory's Dock support on macOS: the click on a running app's icon (part of the Facthory patch set, facthory/dock/)"
+
+# Its Objective-C class needs `unsafe`, which the workspace forbids everywhere else; `forbid` leaves no
+# exception, so this crate states its own level. Every block says why it is sound.
+[lints.rust]
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+wildcard_imports = "deny"
+undocumented_unsafe_blocks = "deny"
+
+# At the versions Cargo.lock already pins for the window (winit, muda).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSEnumerator", "NSError", "NSNotification", "NSObject", "NSString"] }
+
+# It needs the process's main thread, which cargo's test harness keeps for itself.
+[[test]]
+name = "dock_click"
+harness = false
