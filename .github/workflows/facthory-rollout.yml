@@ -1,7 +1,7 @@
 name: Facthory Page rollout
 
-# A release reaches its copies in steps: its update feed latest.json (facthory/release.py) offers
-# the update to 10% of copies, then 25%, 50% and all of them a day apart, by the release's age; the
+# A release reaches every copy at its next check: its update feed latest.json (facthory/release.py)
+# offers it to all of them at once, or in the steps STAGED there names, by the release's age; the
 # apps follow it (facthory/update/facthory_update.rs). A published release and its feed can't
 # change. To stop a rollout, `halt` marks the release a pre-release: the latest
 # release is the one before it again, and the feed every copy reads, on downloads.facthory.com, is

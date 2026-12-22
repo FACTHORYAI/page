@@ -34,13 +34,14 @@ Files Facthory adds to upstream's tree, and nothing else:
 | `facthory/release.py` | Collects a release's files and writes `SHA256SUMS`, the update feed `latest.json` (with its rollout) and the notes |
 | `facthory/install_check.py` | Installs a release's files on macOS, Windows or Linux as a user would, over the newest release's, and checks versions and signatures |
 | `facthory/downloads.sh` | Serves a release's files and the update feed from `downloads.facthory.com` (Cloudflare R2), for the release and rollout workflows; the feed only once every file it names is served |
-| `.github/workflows/facthory-rollout.yml` | Halts a release's staged rollout (marks it a pre-release, so the one before is the latest again) or resumes it, by hand |
+| `.github/workflows/facthory-rollout.yml` | Halts a release (marks it a pre-release, so the one before is the latest again) or resumes it, by hand |
 | `facthory/packages.py` | Builds the apt and dnf repositories from the newest releases' `.deb` and `.rpm` files, signed |
 | `.github/workflows/facthory-packages.yml` | Publishes those repositories on GitHub Pages: called by the release, or when a person publishes one |
 | `facthory/dmg/background.svg` | The disk image window, from upstream's, in our colours and with our name |
 | `facthory/update/facthory_update.rs` | The updater, copied into the app at build time (see Updates) |
 | `facthory/ui/facthory_logo.rs` | The About box's logo: the mark on a light theme, the mono mark on a dark one. Not copied into the app since upstream 0.21, whose About box is a dialog of the craft libraries with no place for it; kept for when it has one |
-| `facthory/update/updates_ui.rs` | Replaces upstream's update window (`crates/ui-egui/src/updates_ui.rs`): Help's Check for Updates opens our latest release; upstream's updater is left out (see Updates) |
+| `facthory/update/updates_ui.rs` | Replaces upstream's update window (`crates/ui-egui/src/updates_ui.rs`): Help's Check for Updates asks our updater, whose notice shows in the window; upstream's updater is left out (see Updates) |
+| `facthory/dock/` | macOS: the app stays in the Dock when its last window closes and answers a click there (see The Dock) |
 | `.github/workflows/facthory-codeql.yml` | CodeQL for rust, python and actions, by hand only: writes SARIF without uploading it to code scanning and keeps it as the artifact `codeql-sarif` (14 days), so the findings of GitHub's default setup can be read |
 | `.github/workflows/facthory-fidelity.yml` | The fidelity corpus run: weekly, by hand, and on corpus changes; pass rates as the job summary |
 | `facthory/corpus/` | The fidelity corpus (W6): `corpus.toml` (real Office files, pinned, never committed), `fidelity.py` (the runner), `scan.py` (checks a candidate file), and its README |
@@ -83,6 +84,13 @@ upstream's repositories and ids; our builds leave it out, and ours reads the upd
 releases (see Updates).
 
 ## Releases
+
+The version is upstream's, in `Cargo.toml`. A fix of ours that can't wait for upstream's next
+release gets the next patch number in `brand.toml` (`[release]`, today 0.21.1 on 0.21.0): the brand
+writes it into the branded `Cargo.toml`, and the release notes say both numbers. Once upstream's
+number is higher it counts again. When upstream releases the very number we have taken, or one
+below it, the branded build stops and says so: raise ours to the next free number, since tags
+can't move and the apps only take a higher version (`facthory/version.py`, `test_version.py`).
 
 A release is an explicit act. Merging to `main` releases nothing by default. A manual run of
 `.github/workflows/facthory-release.yml` from `main` with `publish` (`gh workflow run
@@ -138,9 +146,12 @@ platform's build or install can't merge.
 `latest.json`, at `https://downloads.facthory.com/feeds/page/latest.json`, is the update feed: the
 version, when it was published, the rollout and, per platform, the file the app updates itself
 from on the same host, with its size and SHA-256. The host's files can't change once written; the
-feed is the latest release's, cached for a minute. The rollout is a schedule written once, since a release can't change after it
-is published: 10% of copies at first, 25% after a day, 50% after two and every copy after three.
-The apps work out the share from the release's age. `facthory-rollout.yml` stops a rollout by hand
+feed is the latest release's, cached for a minute. A release reaches every
+copy at its next check: the rollout is the schedule `[[0, 100]]` (`STAGED` in `release.py`), all of
+them from the first hour. The apps also follow a schedule in steps, such as 10% of copies at first,
+25% after a day, 50% after two and all after three, for when there are enough copies for a first
+step to tell something; it is written once, since a release can't change after it is published, and
+the apps work out the share from the release's age. `facthory-rollout.yml` stops a release by hand
 (`halt` marks the release a pre-release, so the release before it is the latest again and the
 feed is its, which offers no update; copies that took it keep it) and `resume` restores it.
 `serve` uploads a published release to the host again when the release run's upload failed. The `.deb` and `.rpm`
@@ -154,14 +165,37 @@ to add them. Installs from there update with the system.
 ## Updates
 
 `facthory/update/facthory_update.rs` is copied into the app when the brand is applied, and
-`main.rs` gets four calls to it (`brand.toml`): start, the notice, and the install as the app
-quits. Once a day it reads `latest.json`. When that names a newer version and the rollout has
-reached this copy (each copy draws a lasting bucket, 0 to 99, kept as `bucket` in `update.json`,
-and takes the update once the feed's rollout exceeds it), it downloads this
-platform's file in the background and checks its size and SHA-256 against the feed. On macOS
+`main.rs` calls it (`brand.toml`): start, the check a person asks for, the notice in the window in
+use, the install while no window is open, and the install as the app quits. At start and once a day
+while the app runs (after an hour when the read failed) it reads `latest.json`. When that names a
+newer version that has reached this copy (each copy draws a lasting bucket, 0 to 99, kept as
+`bucket` in `update.json`, and takes the update once the feed's rollout exceeds it), it downloads
+this platform's file in the background and checks its size and SHA-256 against the feed. On macOS
 and Windows it also checks that the system accepts the file's signature and that the signer is
 the one who signed the running app. A notice then says the update installs when the app quits,
-with "Restart now":
+with "Restart to update". When a release is halted after a copy downloaded it, the copy drops it at
+its next read.
+
+Help ▸ Check for Updates does the same there and then, for a release at any step (but not for a
+halted one, whose share is none) and for a version that was skipped, and the notice says how it
+goes: checking, up to date, downloading, ready, or why it failed. The notice speaks English and
+German, its words in `facthory_update.rs`: the interface catalogs are upstream's.
+
+On macOS the app stays in the Dock when its last window closes (see the Dock below), so a ready
+update also installs once no window has been open for a minute: no document is open then. The app
+starts again without a window and without coming to the front (`--without-window`). It tries that
+once a version, noted as `unattended` in `update.json`; after a failure the version still installs
+when the app quits.
+
+Whether this copy can take the update's place is looked at before the download: a copy in a
+read-only folder, or without a signature, only gets the notice with the link. A version
+that arrived whole and did not install is downloaded again a day later at the earliest, across
+restarts (`tried` in `update.json`): such a copy says so instead of downloading it at every start.
+A download that broke off starts again at the next check. Check for Updates tries at once.
+
+A file double-clicked in the second in which the app ends to install an update can go unanswered:
+macOS hands it to the process that is ending. A second double-click opens it. The app cannot see
+such a file any more, and only updates by itself after a minute without a window.
 
 | Copy | How it updates |
 | ---- | -------------- |
@@ -174,7 +208,32 @@ with "Restart now":
 Downloads use the system's `curl`, so the app carries no TLS stack. Only builds made by the
 release workflow (`FACTHORY_UPDATE_FEED`) check. Updates are off in runs without preferences,
 with `FACTHORY_UPDATES=off` in the environment, or with `{"enabled": false}` in `update.json` in
-the settings folder; "Skip this version" is kept there too.
+the settings folder, which leaves Check for Updates; "Skip this version" is kept there too.
+
+## The Dock (macOS)
+
+The red button closes the window, asking about unsaved changes, and the app stays in the Dock, as
+Mac document apps do. A click on its icon opens the Start screen, or brings back a minimized
+window. Cmd+Q quits. On Windows and Linux the last window's close still quits the app.
+
+Upstream quits with its last window and has no answer to the click, an Apple event (`rapp`,
+"reopen") that its windowing library doesn't handle. `facthory/dock/crate` is a small crate that
+does; it stands apart because it needs `unsafe` to register the handler, which the workspace
+forbids everywhere else. `facthory/dock/last_window.rs` is what the app does without a window. A
+document opened from the Finder, or a command chosen in the menu bar, opens a window as well.
+`cargo test -p facthory-dock` sends the app's process a real click without a window on the screen;
+`last_window_tests.rs` goes through the close, the click and the quit in the interface's headless
+harness.
+
+Text still being typed in a field is written into the document before a close or a quit asks. The
+close belongs to the document the button was pressed for: a document opened meanwhile keeps its
+window and its work. A quit asks again about a document that was edited while it asked about
+another.
+
+Quitting always ends. A print job that is still being sent holds it for 15 seconds, then the app
+asks whether to quit anyway. As the app leaves, a downloaded update is handed over first, then the
+recovery copies and the print job have a few seconds each, and a watch ends the process after ten.
+A recovery copy is only deleted for a document that was saved or answered for.
 
 ## The check
 

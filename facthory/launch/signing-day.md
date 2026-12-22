@@ -148,13 +148,13 @@ a tag ruleset in github-infra), on the commit it built and checked.
    variable `RELEASE_ON_MERGE` is unset. The version is the one in `Cargo.toml` (`0.12.0` for page and deck, `0.13.0` for grid
    today). The run builds and signs every platform, installs each platform's files on a machine of
    that platform with every signature checked (`facthory/install_check.py`), publishes the release
-   with `SHA256SUMS` and `latest.json` with its staged rollout, serves its files and then the feed
+   with `SHA256SUMS` and `latest.json` with its rollout, serves its files and then the feed
    from `https://downloads.facthory.com` (`facthory/downloads.sh`), and builds the apt and dnf
    repositories at `https://facthoryai.github.io/<app>/`.
 3. **Claude**: check the published release: the checks of the two days above on its files, every
    installer in `SHA256SUMS` (which doesn't list `latest.json`, written after it), and
    `latest.json` naming the version, a file for each platform, `published`, and the rollout
-   `[[0, 10], [24, 25], [48, 50], [72, 100]]`. Then the same on the host: each file at
+   `[[0, 100]]`. Then the same on the host: each file at
    `https://downloads.facthory.com/releases/<app>/<version>/` matches `SHA256SUMS`, and
    `https://downloads.facthory.com/feeds/<app>/latest.json` is that `latest.json`, its file links on
    the host.
@@ -175,12 +175,10 @@ that app's folder of that version on the same host, so updates can only be teste
 2. The next release publishes itself once the owner has set `RELEASE_ON_MERGE=true` (`gh variable set
    RELEASE_ON_MERGE --repo FACTHORYAI/<app> --body true`); until then it is dispatched by hand. The natural one is the next upstream release merged by the
    sync (W3): upstream is at WordCraft v0.12.0, GridCraft v0.13.0 and DeckCraft v0.12.0 on
-   30 October. It reaches 10% of copies first, every copy after three days: for the test, give
-   the test copies `"bucket": 0` in their `update.json`, which the first step already includes.
-3. The app reads the feed at most once a day, across restarts: `last_check` in `update.json` in
-   its settings folder (on macOS `~/Library/Application Support/Facthory Page/`) holds the time of
-   the last read. Wait a day after step 1, or set `"last_check": 0` there, before step 4; a
-   restart within the day shows no notice, and the updater only looks broken.
+   30 October. It reaches every copy at its next check.
+3. The app reads the feed at every start and once a day while it runs; Help ▸ Check for Updates
+   reads it at once. (A copy from before this change reads it at most once a day, across restarts:
+   `"last_check": 0` in `update.json` in its settings folder makes its next start read it.)
 4. Start each installed app. Expected:
    - **macOS**, app in `/Applications`: the notice says the update installs when the app quits;
      after quitting, the new bundle is in place, still `Notarized Developer ID`, and opens.

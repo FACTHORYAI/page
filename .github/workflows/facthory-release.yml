@@ -16,7 +16,7 @@ name: Facthory Page release
 # push builds nothing and says so in the log. A release must sign; each platform's files are installed and checked
 # (facthory/install_check.py, upgrading the newest release's); then the run publishes the GitHub
 # release, which makes the tag v<version>, with SHA256SUMS and the update feed latest.json, whose
-# staged rollout the apps follow (10% of copies, then 25%, 50% and all a day apart; facthory/
+# rollout the apps follow (every copy at its next check; facthory/
 # release.py). It serves the files and, last, the feed from downloads.facthory.com (facthory/
 # downloads.sh), where the apps look, and rebuilds the apt and dnf repositories.
 # facthory-rollout.yml halts or resumes it.
@@ -85,9 +85,11 @@ jobs:
           # The owner's switch: a push to main releases only when the repository variable is `true`.
           RELEASE_ON_MERGE: ${{ vars.RELEASE_ON_MERGE }}
         run: |
-          version=$(awk '/^\[/ { p = ($0 == "[workspace.package]"); next } p && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }' Cargo.toml)
+          # Upstream's number, or ours on top of it (brand.toml, [release]).
+          python3 facthory/test_version.py
+          version=$(python3 facthory/version.py)
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::The version in Cargo.toml (${version}) is not major.minor.patch, which the updater needs."
+            echo "::error::This tree's version (${version}) is not major.minor.patch, which the updater needs."
             exit 1
           fi
           newest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')
@@ -103,7 +105,7 @@ jobs:
           # A published release only: a draft left by a failed run doesn't count (publish replaces it).
           if [ "$wanted" = true ] && [ "$GITHUB_REF" = refs/heads/main ] && ! gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v${version}" >/dev/null 2>&1; then
             if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "${newest#v}" "$version" | sort -V | tail -1)" != "$version" ]; then
-              echo "::warning::Cargo.toml's version ${version} is older than the newest release ${newest}: no release."
+              echo "::warning::Version ${version} is older than the newest release ${newest}: no release."
             elif [ "$asked" != true ]; then
               echo "version ${version} has no release yet; releasing on merge is off (RELEASE_ON_MERGE is not true): dispatch with publish=true to release"
             else
@@ -112,7 +114,7 @@ jobs:
               # deleted, so only a new version gets past one. Any lookup error stops the run.
               tagged=$(bash facthory/tag_commit.sh "v${version}")
               if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
-                echo "::error::Tag v${version} exists on ${tagged}, not on this commit ${GITHUB_SHA}; release from that commit, or raise the version in Cargo.toml (v* tags can't be moved or deleted)."
+                echo "::error::Tag v${version} exists on ${tagged}, not on this commit ${GITHUB_SHA}; release from that commit, or raise the version ([release] in facthory/brand.toml; v* tags can't be moved or deleted)."
                 exit 1
               fi
               release=true
@@ -274,6 +276,39 @@ jobs:
         run: |
           if [ -n "${MACOS_KEYCHAIN:-}" ]; then security delete-keychain "$MACOS_KEYCHAIN" || true; fi
           if [ -n "${NOTARY_KEY_DIR:-}" ]; then rm -rf "$NOTARY_KEY_DIR"; fi
+
+  macos-tests:
+    # What only runs on a Mac: the crate that answers the Dock, the menu's Quit and full screen, and
+    # the app's own tests (the updater, the way the app ends). The branded gate runs on Linux. One
+    # test at a time: they start processes, which share an open lock for a moment.
+    name: macOS tests
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: facthory-macos-tests
+          # Pull requests read main's cache and keep none, so theirs don't push it out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check out craft-i18n
+        # The interface catalogs at craft-i18n.rev (sets CRAFT_I18N_DIR and requires them), which the
+        # brand edits with the tree (facthory/rebrand.py, [i18n]).
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@2b3fb9dc05036f73c77d18f753a3aa9da55fa386
+      - name: Apply the Facthory brand
+        run: python3 facthory/rebrand.py apply
+      - name: The dock crate's and the app's tests
+        run: cargo test --locked -p facthory-dock -p facthorypage -- --test-threads=1
 
   windows:
     name: Windows ${{ matrix.arch }}
@@ -515,7 +550,7 @@ jobs:
   publish:
     # A release is published by this run: no person checks it first. Other runs write the same
     # files and keep them as an artifact.
-    needs: [version, verify]
+    needs: [version, verify, macos-tests]
     if: needs.version.outputs.build == 'true'
     runs-on: ubuntu-24.04
     # A release serves its files from downloads.facthory.com, with the environment's DOWNLOADS_TOKEN.
@@ -535,7 +570,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
           REPO: ${{ github.repository }}
-          # The staged rollout the apps follow: 10% of copies first, all of them after three days.
+          # The feed carries the rollout the apps follow: STAGED in release.py, every copy at once.
           FACTHORY_ROLLOUT: staged
           # The feed's files are those downloads.facthory.com serves.
           FACTHORY_DOWNLOADS: https://downloads.facthory.com
@@ -566,7 +601,7 @@ jobs:
             local tagged
             tagged=$(bash facthory/tag_commit.sh "$tag") || return 1
             if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
-              echo "::error::Tag ${tag} appeared on ${tagged} during this run, not on ${GITHUB_SHA}; nothing published. Raise the version in Cargo.toml."
+              echo "::error::Tag ${tag} appeared on ${tagged} during this run, not on ${GITHUB_SHA}; nothing published. Raise the version ([release] in facthory/brand.toml)."
               return 1
             fi
           }
@@ -637,7 +672,7 @@ jobs:
     # releases nothing). It runs even in a cancelled run, because a skipped required check counts
     # as passing.
     name: release
-    needs: [version, preflight, macos, windows, linux, verify, publish]
+    needs: [version, preflight, macos, macos-tests, windows, linux, verify, publish]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -646,7 +681,7 @@ jobs:
           VERSION: ${{ needs.version.result }}
           BUILD: ${{ needs.version.outputs.build }}
           RESULTS: >-
-            preflight=${{ needs.preflight.result }} macOS=${{ needs.macos.result }} Windows=${{ needs.windows.result }}
+            preflight=${{ needs.preflight.result }} macOS=${{ needs.macos.result }} macOS-tests=${{ needs.macos-tests.result }} Windows=${{ needs.windows.result }}
             Linux=${{ needs.linux.result }} install=${{ needs.verify.result }}
             publish=${{ needs.publish.result }}
         run: |

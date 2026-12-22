@@ -246,9 +246,10 @@ can differ, mainly in documents set in Aptos (see sections 4 and 5).
 **Can several people edit one document at the same time?** Not in Facthory Page. Use Facthory's
 workspace for that (section 7).
 
-**How do I update?** Facthory Page checks for a new version once a day, downloads it in the
-background and installs it when you quit (or right away with **Restart now**); your settings are
-kept. Linux `.deb` and `.rpm` installs update with your package manager.
+**How do I update?** Facthory Page looks for a new version when it starts and once a day,
+downloads it in the background and installs it when you quit (or right away with **Restart to
+update**); your settings are kept. On a Mac it also installs while no window is open. **Help ▸ Check
+for Updates** looks at once. Linux `.deb` and `.rpm` installs update with your package manager.
 
 **Does it run on a phone or tablet?** Not at the moment.
 

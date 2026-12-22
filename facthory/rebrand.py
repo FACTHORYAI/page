@@ -399,6 +399,26 @@ def i18n_files(brand: dict) -> list[str]:
     return sorted(tables + data)
 
 
+def apply_version() -> None:
+    """Our own version number, where brand.toml gives one ([release], version.py): Cargo.toml's workspace version,
+    which the build and the packages read; `cargo metadata` below carries it into Cargo.lock."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import version
+
+    try:
+        ours, upstream = version.of_tree(ROOT)
+    except version.VersionError as e:
+        raise BrandError(str(e)) from e
+    if ours == upstream:
+        return
+    manifest = ROOT / "Cargo.toml"
+    head, table, rest = manifest.read_text(encoding="utf-8").partition("[workspace.package]\n")
+    old = f'version = "{upstream}"\n'
+    if not table or rest.partition("\n[")[0].count(old) != 1:
+        raise BrandError("Cargo.toml: [workspace.package] has no version of its own any more")
+    manifest.write_text(head + table + rest.replace(old, f'version = "{ours}"\n', 1), encoding="utf-8")
+
+
 def apply() -> None:
     if STAMP.exists():
         raise BrandError(f"this tree is already branded ({STAMP.name} exists); start from a fresh checkout")
@@ -422,6 +442,8 @@ def apply() -> None:
     apply_rules(brand, files, "after")
     apply_copies(brand)
     apply_deletes(brand)
+    if (ROOT / "Cargo.toml").exists():
+        apply_version()
     if (ROOT / "Cargo.lock").exists():
         if not shutil.which("cargo"):
             raise BrandError("cargo is needed to put the renamed Cargo.lock back in order")
