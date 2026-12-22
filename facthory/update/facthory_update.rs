@@ -69,6 +69,7 @@ const FEED_MAX: u64 = 64 * 1024;
 const FILE_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
 /// How long the process may take to end once it leaves ([`end_within`]).
+#[cfg_attr(test, allow(dead_code))] // the tests' process goes on
 pub const END_LIMIT: Duration = Duration::from_secs(10);
 
 /// How the last check went.
@@ -1705,6 +1706,7 @@ mod tests {
 
     /// A process that hangs as it leaves is ended. In a child: the test's own must go on.
     #[test]
+    #[allow(clippy::disallowed_methods)] // native only
     fn the_exit_has_a_limit() {
         const CHILD: &str = "FACTHORY_TEST_EXIT_LIMIT";
         if std::env::var_os(CHILD).is_some() {
