@@ -1062,7 +1062,8 @@ replace = """
         }
         self.app.logic(ctx);
         // An update that is ready installs while no window is open; the app starts again without one.
-        if facthory_update::idle(ctx, self.app.without_window()) {
+        // Not over a print job: its quit would open a window to say so.
+        if facthory_update::idle(ctx, self.app.without_window() && !self.app.printing.busy()) {
             self.app.quit();
         }
         #[cfg(target_os = "macos")]
